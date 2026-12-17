@@ -68,8 +68,8 @@ build_exe.bat
 build_installer.bat
 ```
 
-- `build_exe.bat` (or `build_exe.ps1`) builds the standalone executable at `dist\Groove.exe`.
-- `build_installer.bat` (or `build_installer.ps1`) creates `installer\GrooveSetup.exe` and requires **Inno Setup 6** installed on the build machine.
+- `build_exe.bat` builds the standalone executable at `dist\Groove.exe`.
+- `build_installer.bat` creates `installer\GrooveSetup.exe` and requires **Inno Setup 6** installed on the build machine.
 
 ### Bundling FFmpeg
 
