@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import re
 import threading
+import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
@@ -40,7 +41,9 @@ _SUSPICIOUS_RELEASE_WORDS = (
 
 
 def _normalized(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", value.lower())
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch)).casefold()
+    return re.sub(r"[^\w]+", "", text).replace("_", "")
 
 
 def clean_track_title(title: str, artist_name: str | None = None) -> str:
@@ -340,11 +343,20 @@ class DownloadService:
     def _download_artist(self, item: DownloadQueueItem, cancel_event: threading.Event) -> None:
         artist = item.source.raw_data
         artist_name = artist.get("name", item.source.title)
+        fallback_ids = [
+            str(value)
+            for value in (artist.get("_fallback_deezer_id"), artist.get("_fallback_itunes_id"))
+            if value
+        ]
 
         include_suspicious = bool(item.source.raw_data.get("_include_suspicious_releases"))
         releases: list[dict] = []
         for release_type in ("album", "ep", "single"):
-            for release in self.metadata_service.get_release_groups_for_artist(artist["id"], release_type):
+            for release in self.metadata_service.get_release_groups_for_artist(
+                artist["id"],
+                release_type,
+                fallback_ids=fallback_ids,
+            ):
                 release = dict(release)
                 release["_requested_type"] = release_type
                 if not self._should_skip_release(release, include_suspicious=include_suspicious):
@@ -356,8 +368,9 @@ class DownloadService:
             release.get("title", ""),
         ))
 
+        youtube_tracks = self._selected_youtube_tracks(item)
         youtube_covers = self._selected_youtube_covers(item)
-        item.total_steps = max(len(releases) + len(youtube_covers), 1)
+        item.total_steps = max(len(releases) + len(youtube_tracks) + len(youtube_covers), 1)
         item.completed_steps = 0
         seen_tracks: set[str] = set()
 
@@ -401,6 +414,13 @@ class DownloadService:
             item.detail_message = f"Processed {item.completed_steps} of {item.total_steps} items."
             self._emit_snapshot()
 
+        for track in youtube_tracks:
+            self._check_canceled(item)
+            self._download_youtube_artist_track(item, track, artist_name, cancel_event)
+            item.completed_steps += 1
+            item.progress = (item.completed_steps / item.total_steps) * 100
+            self._emit_snapshot()
+
         for cover in youtube_covers:
             self._check_canceled(item)
             self._download_youtube_cover(item, cover, artist_name, cancel_event)
@@ -422,9 +442,9 @@ class DownloadService:
         item.detail_message = f"Single: {title}"
         self._emit_snapshot()
 
-        cover_url = None
+        cover_url = single.get("_cover_url")
         release_group_id = single.get("id")
-        if release_group_id:
+        if not cover_url and release_group_id:
             cover_url = self.metadata_service.get_cover_url(release_group_id)
 
         release_id = single.get("id", "")
@@ -493,7 +513,7 @@ class DownloadService:
         item.status_message = "Finding album cover"
         item.detail_message = f"Album: {album_title}"
         self._emit_snapshot()
-        cover_url = self.metadata_service.get_album_cover_url(
+        cover_url = album.get("_cover_url") or self.metadata_service.get_album_cover_url(
             album_title=album_title,
             artist_name=artist_name,
             release_group_id=album.get("id"),
@@ -694,9 +714,9 @@ class DownloadService:
         title = clean_track_title(song.get("_clean_title") or song.get("title", item.source.title), artist_name)
         folder = self.settings.download_folder / safe_name(artist_name) / "Singles"
 
-        cover_url = None
+        cover_url = song.get("_cover_url")
         releases = song.get("releases", [])
-        if releases:
+        if not cover_url and releases:
             release_group = releases[0].get("release-group") or {}
             release_group_id = release_group.get("id") or releases[0].get("id")
             if release_group_id:
@@ -723,8 +743,9 @@ class DownloadService:
             release_group = first_release.get("release-group") or {}
             release_group_id = release_group.get("id") or first_release.get("id")
 
+        direct_url = song.get("_youtube_url")
         output_path = self.youtube_service.download_media(
-            query=self._track_search_query(artist_name, title),
+            query=direct_url or self._track_search_query(artist_name, title),
             output_no_ext=self._unique_output_no_ext(folder, title, self._media_format_for_item(item)),
             quality=self.settings.mp3_quality,
             media_format=self._media_format_for_item(item),
@@ -739,8 +760,8 @@ class DownloadService:
                 musicbrainz_release_group_id=release_group_id,
                 musicbrainz_recording_id=song.get("id") or item.source.musicbrainz_id,
             ),
-            expected_title=title,
-            expected_artist=artist_name,
+            expected_title=None if direct_url else title,
+            expected_artist=None if direct_url else artist_name,
             progress_callback=lambda progress, message: self._update_item_progress(
                 item, progress, message
             ),
@@ -749,6 +770,50 @@ class DownloadService:
         item.output_paths.append(output_path)
         item.completed_steps = 1
         item.total_steps = 1
+
+    def _selected_youtube_tracks(self, item: DownloadQueueItem) -> list[dict]:
+        tracks = list(item.source.raw_data.get("_youtube_tracks") or [])
+        selected: list[dict] = []
+        for track in tracks:
+            video_id = str(track.get("id") or track.get("url") or track.get("title") or "")
+            if self._is_allowed_download_key(item, f"youtube-track:{video_id}"):
+                selected.append(track)
+        return selected
+
+    def _download_youtube_artist_track(
+        self,
+        item: DownloadQueueItem,
+        track: dict,
+        artist_name: str,
+        cancel_event: threading.Event,
+    ) -> None:
+        title = clean_track_title(str(track.get("title") or "Unknown track"), artist_name)
+        channel = str(track.get("channel") or artist_name)
+        target = track.get("url") or track.get("webpage_url") or self._track_search_query(artist_name, title)
+        folder = self.settings.download_folder / safe_name(artist_name) / "Singles"
+        item.status_message = f"Downloading {self._media_format_for_item(item).upper()} track"
+        item.detail_message = f"Track: {title} ({channel})"
+        self._emit_snapshot()
+        output_path = self.youtube_service.download_media(
+            query=target,
+            output_no_ext=self._unique_output_no_ext(folder, title, self._media_format_for_item(item)),
+            quality=self.settings.mp3_quality,
+            media_format=self._media_format_for_item(item),
+            video_quality=self._video_quality_for_item(item),
+            cover_url=track.get("thumbnail_url"),
+            metadata=self._mp3_metadata(
+                title=title,
+                artist_name=artist_name,
+                album_title="Singles",
+                album_artist=artist_name,
+                source=f"YouTube - {channel}",
+            ),
+            progress_callback=lambda progress, message: self._update_item_progress(
+                item, progress, f"{title}: {message}"
+            ),
+            cancel_event=cancel_event,
+        )
+        item.output_paths.append(output_path)
 
     def _selected_youtube_covers(self, item: DownloadQueueItem) -> list[dict]:
         covers = list(item.source.raw_data.get("_trusted_youtube_covers") or [])
@@ -1022,9 +1087,10 @@ class DownloadService:
         return False
 
     def _track_key(self, title: str) -> str:
-        value = title.lower()
+        value = unicodedata.normalize("NFKD", str(title or ""))
+        value = "".join(ch for ch in value if not unicodedata.combining(ch)).casefold()
         value = re.sub(r"\([^)]*\)", "", value)
         value = re.sub(r"\[[^]]*\]", "", value)
         value = re.sub(r"\b(feat|ft|with)\b.*$", "", value)
-        value = re.sub(r"[^a-z0-9]+", "", value)
+        value = re.sub(r"[^\w]+", "", value).replace("_", "")
         return value.strip()

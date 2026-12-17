@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import threading
+import unicodedata
 from dataclasses import replace
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -155,7 +157,9 @@ def repolish(widget: QWidget) -> None:
 
 
 def _normalized(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", value.lower())
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch)).casefold()
+    return re.sub(r"[^\w]+", "", text).replace("_", "")
 
 
 def clean_track_title(title: str, artist_name: str | None = None) -> str:
@@ -578,7 +582,23 @@ class MusicDownloaderQtApp(QMainWindow):
         footer_layout.addWidget(self.open_btn, 0, Qt.AlignRight | Qt.AlignBottom)
         root.addWidget(self.footer)
 
+        self._update_compact_card_widths()
         self.show_screen("welcome")
+
+    def _update_compact_card_widths(self) -> None:
+        available = max(520, self.width() - 52)
+        half_width = max(520, min(available, int(self.width() * 0.50)))
+        for card in (
+            getattr(self, "music_card", None),
+            getattr(self, "video_card", None),
+            getattr(self, "downloads_card", None),
+        ):
+            if card is not None:
+                card.setFixedWidth(half_width)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_compact_card_widths()
 
     def build_welcome_page(self) -> QWidget:
         page = QWidget()
@@ -636,11 +656,13 @@ class MusicDownloaderQtApp(QMainWindow):
 
         card = QFrame()
         card.setObjectName("Card")
+        card.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Maximum)
+        self.music_card = card
         form = QVBoxLayout(card)
-        form.setContentsMargins(20, 18, 20, 18)
-        form.setSpacing(12)
+        form.setContentsMargins(18, 14, 18, 14)
+        form.setSpacing(10)
         form.addWidget(label("Find music", "SectionTitle"))
-        form.addWidget(label("Search artists, albums, or songs. Music results are queued as MP3 files. Band and artist images are loaded from Wikipedia/Wikimedia when available.", "Muted", True))
+        form.addWidget(label("Search artists, albums, or songs. Music results are queued as MP3 files.", "Muted", True))
 
         mode_row = QHBoxLayout()
         self.mode_group = QButtonGroup(self)
@@ -669,7 +691,7 @@ class MusicDownloaderQtApp(QMainWindow):
         form.addLayout(fields)
 
         actions = QHBoxLayout()
-        self.search_status = label("Search for an artist, album, or song to get started.", "Muted")
+        self.search_status = label("Search for an artist, album, or song to get started.", "Muted", True)
         actions.addWidget(self.search_status, 1)
         self.search_button = QPushButton("Search")
         self.search_button.setObjectName("Primary")
@@ -680,7 +702,7 @@ class MusicDownloaderQtApp(QMainWindow):
         self.add_button.clicked.connect(self.add_selected_results_to_queue)
         actions.addWidget(self.add_button)
         form.addLayout(actions)
-        layout.addWidget(card)
+        layout.addWidget(card, 0, Qt.AlignHCenter)
 
         self.results_area = QScrollArea()
         self.results_area.setWidgetResizable(True)
@@ -694,6 +716,9 @@ class MusicDownloaderQtApp(QMainWindow):
         self.results_area.viewport().setAutoFillBackground(False)
         layout.addWidget(self.results_area, 1)
         self.results_area.setVisible(False)
+        self.music_empty_spacer = QWidget()
+        self.music_empty_spacer.setAttribute(Qt.WA_TranslucentBackground, True)
+        layout.addWidget(self.music_empty_spacer, 1)
         self.update_mode("artist")
         return page
 
@@ -705,11 +730,13 @@ class MusicDownloaderQtApp(QMainWindow):
 
         card = QFrame()
         card.setObjectName("Card")
+        card.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Maximum)
+        self.video_card = card
         form = QVBoxLayout(card)
-        form.setContentsMargins(20, 18, 20, 18)
-        form.setSpacing(12)
+        form.setContentsMargins(18, 14, 18, 14)
+        form.setSpacing(10)
         form.addWidget(label("Find videos", "SectionTitle"))
-        form.addWidget(label("Search YouTube videos directly. Results are ranked by popularity when view-count data is available. These downloads are queued as MP4 files.", "Muted", True))
+        form.addWidget(label("Search YouTube videos directly. Results are ranked by popularity when available and queued as MP4 files.", "Muted", True))
 
         self.video_query_input = QLineEdit()
         self.video_query_input.setPlaceholderText("Video search, YouTube URL, artist live show, tutorial, clip...")
@@ -717,7 +744,7 @@ class MusicDownloaderQtApp(QMainWindow):
         form.addWidget(self.video_query_input)
 
         actions = QHBoxLayout()
-        self.video_status = label("Search for a video to get started.", "Muted")
+        self.video_status = label("Search for a video to get started.", "Muted", True)
         actions.addWidget(self.video_status, 1)
         self.video_search_button = QPushButton("Search videos")
         self.video_search_button.setObjectName("Primary")
@@ -728,7 +755,7 @@ class MusicDownloaderQtApp(QMainWindow):
         self.video_add_button.clicked.connect(self.add_selected_video_results_to_queue)
         actions.addWidget(self.video_add_button)
         form.addLayout(actions)
-        layout.addWidget(card)
+        layout.addWidget(card, 0, Qt.AlignHCenter)
 
         self.video_results_area = QScrollArea()
         self.video_results_area.setWidgetResizable(True)
@@ -742,6 +769,9 @@ class MusicDownloaderQtApp(QMainWindow):
         self.video_results_area.viewport().setAutoFillBackground(False)
         layout.addWidget(self.video_results_area, 1)
         self.video_results_area.setVisible(False)
+        self.video_empty_spacer = QWidget()
+        self.video_empty_spacer.setAttribute(Qt.WA_TranslucentBackground, True)
+        layout.addWidget(self.video_empty_spacer, 1)
         return page
 
     def build_downloads_page(self) -> QWidget:
@@ -751,8 +781,11 @@ class MusicDownloaderQtApp(QMainWindow):
         layout.setSpacing(14)
         card = QFrame()
         card.setObjectName("Card")
+        card.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Maximum)
+        self.downloads_card = card
         c = QVBoxLayout(card)
-        c.setContentsMargins(20, 18, 20, 18)
+        c.setContentsMargins(18, 14, 18, 14)
+        c.setSpacing(10)
         c.addWidget(label("Download queue", "SectionTitle"))
         self.queue_summary = label("No downloads yet.", "Muted")
         c.addWidget(self.queue_summary)
@@ -772,7 +805,7 @@ class MusicDownloaderQtApp(QMainWindow):
         row.addWidget(self.cancel_all_button)
         row.addStretch(1)
         c.addLayout(row)
-        layout.addWidget(card)
+        layout.addWidget(card, 0, Qt.AlignHCenter)
 
         self.queue_area = QScrollArea()
         self.queue_area.setWidgetResizable(True)
@@ -786,6 +819,9 @@ class MusicDownloaderQtApp(QMainWindow):
         self.queue_area.viewport().setAutoFillBackground(False)
         layout.addWidget(self.queue_area, 1)
         self.queue_area.setVisible(False)
+        self.downloads_empty_spacer = QWidget()
+        self.downloads_empty_spacer.setAttribute(Qt.WA_TranslucentBackground, True)
+        layout.addWidget(self.downloads_empty_spacer, 1)
         return page
 
     def build_settings_page(self) -> QWidget:
@@ -934,12 +970,19 @@ class MusicDownloaderQtApp(QMainWindow):
             if filters.mode == "artist":
                 raw = self.metadata_service.search_artist(filters.artist)
                 results = [self._build_artist_result(item) for item in raw]
+                if not results:
+                    yt_tracks = self.youtube_service.search(f"{filters.artist} music", 8)
+                    if yt_tracks:
+                        results = [self._build_youtube_artist_result(filters.artist, yt_tracks)]
             elif filters.mode == "album":
                 raw = self.metadata_service.search_album(filters.album, filters.artist)
                 results = [self._build_album_result(item, filters.artist) for item in raw]
             else:
                 raw = self.metadata_service.search_recording(filters.song, filters.artist)
                 results = [self._build_song_result(item, filters.artist) for item in raw]
+                if not results:
+                    yt_songs = self.youtube_service.search(f"{filters.artist} {filters.song}", 5)
+                    results = [self._build_youtube_song_result(item, filters.artist) for item in yt_songs]
             self.event_queue.put(("search_results", results))
         except Exception as exc:
             self.logger.exception("Search failed: %s", exc)
@@ -988,12 +1031,88 @@ class MusicDownloaderQtApp(QMainWindow):
             raw_data=raw_data,
         )
 
+    def _artist_fallback_ids(self, artist: dict) -> list[str]:
+        return [
+            str(value)
+            for value in (artist.get("_fallback_deezer_id"), artist.get("_fallback_itunes_id"))
+            if value
+        ]
+
+    def _build_youtube_artist_result(self, artist_name: str, yt_tracks: list[dict]) -> SearchResult:
+        raw_data = {
+            "id": f"youtube:{artist_name}",
+            "name": artist_name,
+            "_source": "youtube",
+            "_media_format": "mp3",
+            "_youtube_tracks": yt_tracks,
+        }
+        return SearchResult(
+            id=uuid4().hex,
+            result_type="Artist",
+            title=artist_name,
+            subtitle="Independent artist (YouTube)",
+            description="Found via YouTube search. Select to review and pick tracks to download as MP3.",
+            metadata_lines=[
+                f"Tracks found: {', '.join(clean_track_title(item.get('title', ''), artist_name) for item in yt_tracks[:4])}",
+                f"Top channel: {yt_tracks[0].get('channel') or 'YouTube'}",
+            ],
+            thumbnail_url=yt_tracks[0].get("thumbnail_url") if yt_tracks else None,
+            artist_name=artist_name,
+            musicbrainz_id=raw_data["id"],
+            raw_data=raw_data,
+        )
+
+    def _build_youtube_song_result(self, video: dict, artist_name: str) -> SearchResult:
+        raw_title = str(video.get("title") or "Unknown Song")
+        title = clean_track_title(raw_title, artist_name)
+        channel = str(video.get("channel") or artist_name)
+        duration = video.get("duration") or "Unknown length"
+        raw_data = {
+            "id": f"youtube:{video.get('id') or uuid4().hex}",
+            "title": title,
+            "_clean_title": title,
+            "_media_format": "mp3",
+            "_source": "youtube",
+            "_youtube_url": video.get("url"),
+            "_cover_url": video.get("thumbnail_url"),
+            "releases": [],
+        }
+        return SearchResult(
+            id=uuid4().hex,
+            result_type="Song",
+            title=title,
+            subtitle=f"{artist_name} - {duration}",
+            description="Single track found via YouTube.",
+            metadata_lines=[
+                f"Channel: {channel}",
+                f"YouTube preview: {raw_title}",
+            ],
+            thumbnail_url=video.get("thumbnail_url"),
+            artist_name=artist_name,
+            musicbrainz_id=raw_data["id"],
+            raw_data=raw_data,
+        )
+
     def _build_artist_result(self, artist: dict) -> SearchResult:
         name = artist.get("name", "Unknown Artist")
+        fallback_ids = self._artist_fallback_ids(artist)
         youtube = self.youtube_service.search(f"{name} most popular songs", 4)
-        albums = self.metadata_service.get_release_groups_for_artist(artist["id"], "album")[:4]
-        singles = self.metadata_service.get_release_groups_for_artist(artist["id"], "single")[:4]
-        wiki_image = self.metadata_service.get_wikipedia_image_url(name)
+        albums = self.metadata_service.get_release_groups_for_artist(
+            artist["id"], "album", fallback_ids=fallback_ids
+        )[:4]
+        singles = self.metadata_service.get_release_groups_for_artist(
+            artist["id"], "single", fallback_ids=fallback_ids
+        )[:4]
+        wiki_image = None if artist.get("_image_url") else self.metadata_service.get_wikipedia_image_url(name)
+        album_cover = next((item.get("_cover_url") for item in albums + singles if item.get("_cover_url")), None)
+        description = self.metadata_service.get_wikipedia_summary(name)
+        if description == "No description available.":
+            genre = artist.get("_genre")
+            source = str(artist.get("_source") or "").title()
+            if genre and source:
+                description = f"{genre} artist found via {source}."
+            elif source:
+                description = f"Artist found via {source}."
         raw_data = dict(artist)
         raw_data["_media_format"] = "mp3"
         return SearchResult(
@@ -1001,13 +1120,13 @@ class MusicDownloaderQtApp(QMainWindow):
             result_type="Artist",
             title=name,
             subtitle=self._artist_subtitle(artist),
-            description=self.metadata_service.get_wikipedia_summary(name),
+            description=description,
             metadata_lines=[
                 f"Albums preview: {', '.join(item.get('title', 'Unknown') for item in albums) or 'Not available'}",
                 f"Singles preview: {', '.join(item.get('title', 'Unknown') for item in singles) or 'Not available'}",
                 f"YouTube preview: {youtube[0]['title'] if youtube else 'Not found'}",
             ],
-            thumbnail_url=wiki_image or (youtube[0]["thumbnail_url"] if youtube else None),
+            thumbnail_url=artist.get("_image_url") or wiki_image or album_cover or (youtube[0]["thumbnail_url"] if youtube else None),
             artist_name=name,
             musicbrainz_id=artist.get("id"),
             raw_data=raw_data,
@@ -1015,24 +1134,25 @@ class MusicDownloaderQtApp(QMainWindow):
 
     def _build_album_result(self, album: dict, artist_name: str) -> SearchResult:
         title = album.get("title", "Unknown Album")
+        effective_artist = str(album.get("_artist_name") or artist_name).strip() or artist_name
         tracks = self.metadata_service.get_tracks_from_release_group(album["id"])
-        youtube = self.youtube_service.search(f"{artist_name} {title} full album", 2)
-        cover_image = self.metadata_service.get_cover_url(album["id"])
-        wiki_image = self.metadata_service.get_wikipedia_image_url(artist_name)
+        youtube = self.youtube_service.search(f"{effective_artist} {title} full album", 2)
+        cover_image = album.get("_cover_url") or self.metadata_service.get_cover_url(album["id"])
+        wiki_image = None if cover_image else self.metadata_service.get_wikipedia_image_url(effective_artist)
         raw_data = dict(album)
         raw_data["_media_format"] = "mp3"
         return SearchResult(
             id=uuid4().hex,
             result_type="Album",
             title=title,
-            subtitle=f"{artist_name} - {album.get('first-release-date', 'Unknown date')}",
+            subtitle=f"{effective_artist} - {album.get('first-release-date') or 'Unknown date'}",
             description=f"{len(tracks)} tracks found." if tracks else "Track list not available.",
             metadata_lines=[
                 f"Tracks: {', '.join(track['title'] for track in tracks[:8]) or 'Not available'}",
                 f"YouTube preview: {youtube[0]['title'] if youtube else 'Not found'}",
             ],
             thumbnail_url=cover_image or wiki_image or (youtube[0]["thumbnail_url"] if youtube else None),
-            artist_name=artist_name,
+            artist_name=effective_artist,
             musicbrainz_id=album.get("id"),
             raw_data=raw_data,
         )
@@ -1043,7 +1163,8 @@ class MusicDownloaderQtApp(QMainWindow):
         title = clean_track_title(raw_title, artists)
         youtube = self.youtube_service.search(f"{artists} {title}", 2)
         primary_artist = artists.split(",")[0].strip() or artists
-        wiki_image = self.metadata_service.get_wikipedia_image_url(primary_artist)
+        cover_image = song.get("_cover_url")
+        wiki_image = None if cover_image else self.metadata_service.get_wikipedia_image_url(primary_artist)
         raw_data = dict(song)
         raw_data["_media_format"] = "mp3"
         raw_data["_clean_title"] = title
@@ -1057,7 +1178,7 @@ class MusicDownloaderQtApp(QMainWindow):
                 f"Appears on: {', '.join(release.get('title', 'Unknown') for release in song.get('releases', [])[:5]) or 'Not available'}",
                 f"YouTube preview: {youtube[0]['title'] if youtube else 'Not found'}",
             ],
-            thumbnail_url=wiki_image or (youtube[0]["thumbnail_url"] if youtube else None),
+            thumbnail_url=cover_image or wiki_image or (youtube[0]["thumbnail_url"] if youtube else None),
             artist_name=artists,
             musicbrainz_id=song.get("id"),
             raw_data=raw_data,
@@ -1067,23 +1188,26 @@ class MusicDownloaderQtApp(QMainWindow):
     def _artist_subtitle(self, artist: dict) -> str:
         country = str(artist.get("country") or "").strip()
         artist_type = str(artist.get("type") or "").strip().lower()
+        source = str(artist.get("_source") or "").strip().lower()
         if country:
             return f"{country} artist"
         if artist_type == "group":
             return "Music group"
         if artist_type == "person":
             return "Artist"
-        if artist_type:
+        if artist_type and artist_type != "artist":
             return artist_type.title()
+        if source in {"deezer", "itunes"}:
+            return f"Artist ({source.title()})"
         return "Artist"
 
     def _track_key(self, title: str) -> str:
-        import re
-        value = title.lower()
+        value = unicodedata.normalize("NFKD", str(title or ""))
+        value = "".join(ch for ch in value if not unicodedata.combining(ch)).casefold()
         value = re.sub(r"\([^)]*\)", "", value)
         value = re.sub(r"\[[^]]*\]", "", value)
         value = re.sub(r"\b(feat|ft|with)\b.*$", "", value)
-        value = re.sub(r"[^a-z0-9]+", "", value)
+        value = re.sub(r"[^\w]+", "", value).replace("_", "")
         return value.strip()
 
     def _is_suspicious_release(self, release: dict) -> bool:
@@ -1098,8 +1222,11 @@ class MusicDownloaderQtApp(QMainWindow):
         for result in results:
             suspicious: list[dict] = []
             if result.result_type == "Artist" and result.musicbrainz_id:
+                fallback_ids = self._artist_fallback_ids(result.raw_data)
                 for release_type in ("album", "ep", "single"):
-                    for release in self.metadata_service.get_release_groups_for_artist(result.musicbrainz_id, release_type):
+                    for release in self.metadata_service.get_release_groups_for_artist(
+                        result.musicbrainz_id, release_type, fallback_ids=fallback_ids
+                    ):
                         release = dict(release)
                         release["_requested_type"] = release_type
                         if self._is_suspicious_release(release):
@@ -1120,8 +1247,11 @@ class MusicDownloaderQtApp(QMainWindow):
         for result in results:
             suspicious: list[dict] = []
             if result.result_type == "Artist" and result.musicbrainz_id:
+                fallback_ids = self._artist_fallback_ids(result.raw_data)
                 for release_type in ("album", "ep", "single"):
-                    for release in self.metadata_service.get_release_groups_for_artist(result.musicbrainz_id, release_type):
+                    for release in self.metadata_service.get_release_groups_for_artist(
+                        result.musicbrainz_id, release_type, fallback_ids=fallback_ids
+                    ):
                         release = dict(release)
                         release["_requested_type"] = release_type
                         if self._is_suspicious_release(release):
@@ -1164,8 +1294,11 @@ class MusicDownloaderQtApp(QMainWindow):
 
             if result.result_type == "Artist" and result.musicbrainz_id:
                 include_suspicious = bool(result.raw_data.get("_include_suspicious_releases"))
+                fallback_ids = self._artist_fallback_ids(result.raw_data)
                 for release_type in ("album", "ep", "single"):
-                    for release in self.metadata_service.get_release_groups_for_artist(result.musicbrainz_id, release_type):
+                    for release in self.metadata_service.get_release_groups_for_artist(
+                        result.musicbrainz_id, release_type, fallback_ids=fallback_ids
+                    ):
                         release = dict(release)
                         release["_requested_type"] = release_type
                         if self.download_service._should_skip_release(release, include_suspicious=include_suspicious):
@@ -1183,6 +1316,16 @@ class MusicDownloaderQtApp(QMainWindow):
                             title = clean_track_title(release_title, result.title)
                             key = f"release:{release_id}:track:{self._track_key(title)}"
                             rows.append({"result_id": result.id, "key": key, "display": f"{title} (Single)"})
+
+                for yt_track in list(result.raw_data.get("_youtube_tracks") or []):
+                    video_id = yt_track.get("id") or yt_track.get("url") or yt_track.get("title", "")
+                    title = clean_track_title(yt_track.get("title", "Unknown track"), result.title)
+                    channel = yt_track.get("channel") or "YouTube"
+                    rows.append({
+                        "result_id": result.id,
+                        "key": f"youtube-track:{video_id}",
+                        "display": f"{title} ({channel})",
+                    })
 
                 cover_items = self.youtube_service.search_trusted_artist_covers(result.title, 8)
                 result.raw_data["_trusted_youtube_covers"] = cover_items
@@ -1334,6 +1477,7 @@ class MusicDownloaderQtApp(QMainWindow):
         del title
         clear_layout(self.results_layout)
         self.results_area.setVisible(False)
+        self.music_empty_spacer.setVisible(True)
         self.add_button.setEnabled(False)
         if message:
             self.search_status.setText(message)
@@ -1342,9 +1486,11 @@ class MusicDownloaderQtApp(QMainWindow):
         clear_layout(self.results_layout)
         if not self.search_results:
             self.results_area.setVisible(False)
+            self.music_empty_spacer.setVisible(True)
             self.add_button.setEnabled(False)
             return
         self.results_area.setVisible(True)
+        self.music_empty_spacer.setVisible(False)
         for result in self.search_results:
             self.results_layout.addWidget(ResultCard(result, result.id in self.selected_ids, self.toggle_result))
         self.results_layout.addStretch(1)
@@ -1363,6 +1509,7 @@ class MusicDownloaderQtApp(QMainWindow):
         del title
         clear_layout(self.video_results_layout)
         self.video_results_area.setVisible(False)
+        self.video_empty_spacer.setVisible(True)
         self.video_add_button.setEnabled(False)
         if message:
             self.video_status.setText(message)
@@ -1371,9 +1518,11 @@ class MusicDownloaderQtApp(QMainWindow):
         clear_layout(self.video_results_layout)
         if not self.video_results:
             self.video_results_area.setVisible(False)
+            self.video_empty_spacer.setVisible(True)
             self.video_add_button.setEnabled(False)
             return
         self.video_results_area.setVisible(True)
+        self.video_empty_spacer.setVisible(False)
         for result in self.video_results:
             self.video_results_layout.addWidget(ResultCard(result, result.id in self.selected_video_ids, self.toggle_video_result))
         self.video_results_layout.addStretch(1)
@@ -1417,8 +1566,10 @@ class MusicDownloaderQtApp(QMainWindow):
         clear_layout(self.queue_layout)
         if not snapshot.items:
             self.queue_area.setVisible(False)
+            self.downloads_empty_spacer.setVisible(True)
         else:
             self.queue_area.setVisible(True)
+            self.downloads_empty_spacer.setVisible(False)
             for item in snapshot.items:
                 self.queue_layout.addWidget(QueueCard(item, item.id == snapshot.active_item_id, self.download_service.cancel_item))
             self.queue_layout.addStretch(1)

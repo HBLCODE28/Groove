@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from collections.abc import Callable
 from pathlib import Path
@@ -208,7 +209,9 @@ class YouTubeService:
             return False
 
         def normalize(value: str) -> str:
-            return re.sub(r"[^a-z0-9]+", "", value.lower())
+            text = unicodedata.normalize("NFKD", str(value or ""))
+            text = "".join(ch for ch in text if not unicodedata.combining(ch)).casefold()
+            return re.sub(r"[^\w]+", "", text).replace("_", "")
 
         artist_norm = normalize(artist_name.split(",")[0])
         channel_norm = normalize(channel)
@@ -550,6 +553,10 @@ class YouTubeService:
         artist before download. This prevents album downloads from saving the
         same broad/full-album YouTube result for every track.
         """
+        cleaned_query = str(query or "").strip()
+        if cleaned_query.startswith(("http://", "https://")):
+            return [cleaned_query]
+
         fetch_count = max(count, 24) if expected_title else count
         blocked_urls = set(blocked_urls or set())
         options = {
@@ -676,11 +683,12 @@ class YouTubeService:
         return score
 
     def _normalize_youtube_text(self, value: str) -> str:
-        value = str(value or "").lower()
+        value = unicodedata.normalize("NFKD", str(value or ""))
+        value = "".join(ch for ch in value if not unicodedata.combining(ch)).casefold()
         value = re.sub(r"\([^)]*\)", " ", value)
         value = re.sub(r"\[[^]]*\]", " ", value)
         value = re.sub(r"\b(official|audio|video|visualizer|lyrics?|hd|hq|mv)\b", " ", value)
-        value = re.sub(r"[^a-z0-9]+", " ", value)
+        value = re.sub(r"[^\w]+", " ", value).replace("_", " ")
         return re.sub(r"\s+", " ", value).strip()
 
     def _best_thumbnail_url(self, info: dict) -> str | None:
