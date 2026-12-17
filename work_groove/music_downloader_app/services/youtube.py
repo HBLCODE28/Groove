@@ -93,6 +93,10 @@ class DownloadCanceledError(RuntimeError):
     """Raised when the active download is canceled."""
 
 
+class NoVerifiedMatchError(RuntimeError):
+    """Raised when no YouTube candidate matched the requested track."""
+
+
 class CancelAwareLogger:
     def debug(self, msg: str) -> None:
         LOGGER.debug(msg)
@@ -299,6 +303,7 @@ class YouTubeService:
         expected_album: str | None = None,
         expected_duration_seconds: int | None = None,
         blocked_urls: set[str] | None = None,
+        relaxed: bool = False,
         progress_callback: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Path:
@@ -324,6 +329,7 @@ class YouTubeService:
             expected_album=expected_album,
             expected_duration_seconds=expected_duration_seconds,
             blocked_urls=blocked_urls,
+            relaxed=relaxed,
             progress_callback=progress_callback,
             cancel_event=cancel_event,
         )
@@ -421,6 +427,7 @@ class YouTubeService:
         expected_album: str | None = None,
         expected_duration_seconds: int | None = None,
         blocked_urls: set[str] | None = None,
+        relaxed: bool = False,
         progress_callback: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Path:
@@ -429,6 +436,7 @@ class YouTubeService:
         The file is downloaded to a short temporary path, converted to MP3 using
         a direct ffmpeg subprocess, then moved to the final destination.
         """
+        self._check_cancel(cancel_event)
         final_no_ext = output_no_ext
         final_no_ext.parent.mkdir(parents=True, exist_ok=True)
         final_mp3 = final_no_ext.with_suffix(".mp3")
@@ -443,11 +451,50 @@ class YouTubeService:
             expected_album=expected_album,
             expected_duration_seconds=expected_duration_seconds,
             blocked_urls=blocked_urls,
+            relaxed=relaxed,
+            cancel_event=cancel_event,
         )
+        if not attempts and expected_title:
+            # Second pass: unquoted natural query with slightly relaxed matching
+            alt_queries = [
+                f"{expected_artist or ''} {expected_title}".strip(),
+                f"{expected_title} {expected_artist or ''} lyrics".strip(),
+            ]
+            for alt_query in alt_queries:
+                self._check_cancel(cancel_event)
+                if not alt_query or alt_query == query:
+                    continue
+                attempts = self._search_download_candidates(
+                    alt_query,
+                    count=8,
+                    expected_title=expected_title,
+                    expected_artist=expected_artist,
+                    expected_album=expected_album,
+                    expected_duration_seconds=None if relaxed else expected_duration_seconds,
+                    blocked_urls=blocked_urls,
+                    relaxed=True,
+                    cancel_event=cancel_event,
+                )
+                if attempts:
+                    break
+
         if not attempts:
-            if expected_title:
-                raise RuntimeError(f"No verified YouTube result matched: {expected_artist or ''} - {expected_title}")
-            attempts = [f"ytsearch1:{query}"]
+            if expected_title and not relaxed:
+                raise NoVerifiedMatchError(
+                    f"No verified YouTube result matched: {expected_artist or ''} - {expected_title}"
+                )
+            if relaxed:
+                # In explicit retry/relaxed mode, accept top direct search results
+                attempts = self._search_download_candidates(
+                    query,
+                    count=5,
+                    blocked_urls=blocked_urls,
+                    cancel_event=cancel_event,
+                )
+            if not attempts:
+                raise NoVerifiedMatchError(
+                    f"No YouTube result found for: {expected_artist or ''} - {expected_title or query}"
+                )
 
         errors: list[str] = []
 
@@ -546,6 +593,8 @@ class YouTubeService:
         expected_album: str | None = None,
         expected_duration_seconds: int | None = None,
         blocked_urls: set[str] | None = None,
+        relaxed: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> list[str]:
         """Return direct video URLs from YouTube search results.
 
@@ -553,11 +602,12 @@ class YouTubeService:
         artist before download. This prevents album downloads from saving the
         same broad/full-album YouTube result for every track.
         """
+        self._check_cancel(cancel_event)
         cleaned_query = str(query or "").strip()
         if cleaned_query.startswith(("http://", "https://")):
             return [cleaned_query]
 
-        fetch_count = max(count, 24) if expected_title else count
+        fetch_count = max(count, 16 if relaxed else 24) if expected_title else count
         blocked_urls = set(blocked_urls or set())
         options = {
             "quiet": True,
@@ -575,10 +625,12 @@ class YouTubeService:
             LOGGER.warning("YouTube candidate search failed for %s: %s", query, exc)
             return []
 
+        self._check_cancel(cancel_event)
         scored: list[tuple[int, str, dict]] = []
         plain: list[str] = []
         seen: set[str] = set()
         for entry in info.get("entries", []) or []:
+            self._check_cancel(cancel_event)
             url = entry.get("webpage_url")
             video_id = entry.get("id")
             if not url and video_id:
@@ -597,6 +649,7 @@ class YouTubeService:
                     expected_artist,
                     expected_album,
                     expected_duration_seconds,
+                    relaxed=relaxed,
                 )
                 if score > 0:
                     scored.append((score, url, entry))
@@ -605,7 +658,8 @@ class YouTubeService:
 
         if expected_title:
             scored.sort(key=lambda item: item[0], reverse=True)
-            return [url for score, url, _entry in scored if score >= 70][:count]
+            min_score = 45 if relaxed else 70
+            return [url for score, url, _entry in scored if score >= min_score][:count]
         return plain[:count]
 
     def _score_youtube_track_candidate(
@@ -615,6 +669,7 @@ class YouTubeService:
         expected_artist: str | None = None,
         expected_album: str | None = None,
         expected_duration_seconds: int | None = None,
+        relaxed: bool = False,
     ) -> int:
         title = str(entry.get("title") or "")
         channel = str(entry.get("channel") or entry.get("uploader") or "")
@@ -627,13 +682,15 @@ class YouTubeService:
         if not norm_expected:
             return 0
 
-        blocked = (
+        hard_blocked = (
             "full album", "full ep", "album stream", "ep stream", "complete album",
             "complete ep", "entire album", "entire ep", "playlist", "reaction",
-            "cover", "karaoke", "instrumental", "sped up", "nightcore", "remix",
-            "tutorial", "live", "concert", "compilation",
+            "karaoke", "tutorial", "compilation",
         )
-        if any(token in norm_title for token in blocked):
+        soft_blocked = ("cover", "instrumental", "sped up", "nightcore", "remix", "live", "concert")
+        if any(token in norm_title for token in hard_blocked):
+            return 0
+        if not relaxed and any(token in norm_title for token in soft_blocked):
             return 0
 
         title_score = 0
@@ -642,21 +699,24 @@ class YouTubeService:
         elif norm_expected in norm_title:
             title_score = 100
         else:
-            expected_words = {word for word in norm_expected.split() if len(word) > 1}
-            title_words = {word for word in norm_title.split() if len(word) > 1}
+            expected_words = {word for word in norm_expected.split() if len(word) > 1} or set(norm_expected.split())
+            title_words = {word for word in norm_title.split() if len(word) > 1} or set(norm_title.split())
             overlap = len(expected_words & title_words)
-            if expected_words and overlap / max(len(expected_words), 1) >= 0.75:
+            ratio = overlap / max(len(expected_words), 1)
+            if expected_words and ratio >= 0.75:
                 title_score = 75
-        if title_score < 70:
+            elif relaxed and expected_words and ratio >= 0.5:
+                title_score = 55
+        if title_score < (50 if relaxed else 70):
             return 0
 
         duration = entry.get("duration")
         if isinstance(duration, (int, float)) and duration > 0:
-            if duration > 720:
+            if duration > 900:
                 return 0
-            if expected_duration_seconds and expected_duration_seconds > 0:
+            if not relaxed and expected_duration_seconds and expected_duration_seconds > 0:
                 diff = abs(float(duration) - float(expected_duration_seconds))
-                allowed = max(45.0, float(expected_duration_seconds) * 0.35)
+                allowed = max(55.0, float(expected_duration_seconds) * 0.45)
                 if diff > allowed:
                     return 0
 
@@ -665,11 +725,14 @@ class YouTubeService:
             if norm_artist in norm_title or norm_artist in norm_channel:
                 score += 55
             else:
-                artist_words = {word for word in norm_artist.split() if len(word) > 1}
-                text_words = {word for word in f"{norm_title} {norm_channel}".split() if len(word) > 1}
-                if artist_words and len(artist_words & text_words) / max(len(artist_words), 1) >= 0.75:
+                artist_words = {word for word in norm_artist.split() if len(word) > 1} or set(norm_artist.split())
+                text_words = {word for word in f"{norm_title} {norm_channel}".split() if len(word) > 1} or set(f"{norm_title} {norm_channel}".split())
+                overlap_ratio = len(artist_words & text_words) / max(len(artist_words), 1) if artist_words else 0
+                if overlap_ratio >= 0.75:
                     score += 35
-                else:
+                elif relaxed and overlap_ratio >= 0.5:
+                    score += 20
+                elif not relaxed:
                     return 0
 
         if norm_album and norm_album in norm_title:

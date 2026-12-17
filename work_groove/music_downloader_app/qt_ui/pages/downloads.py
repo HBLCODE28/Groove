@@ -24,6 +24,7 @@ class DownloadsPage(QWidget):
     resume_requested = Signal()
     cancel_all_requested = Signal()
     cancel_item_requested = Signal(str)
+    retry_item_requested = Signal(str)
     open_folder_requested = Signal()
     open_path_requested = Signal(str)
 
@@ -101,9 +102,9 @@ class DownloadsPage(QWidget):
         filter_row.setSpacing(8)
         for key, text in (
             ("all", "All"),
-            ("active", "Active & Queued"),
+            ("active", "Active && Queued"),
             ("completed", "Completed"),
-            ("failed", "Failed & Canceled"),
+            ("failed", "Failed && Canceled"),
         ):
             pill = QPushButton(text)
             pill.setObjectName("FilterPill")
@@ -152,15 +153,15 @@ class DownloadsPage(QWidget):
             if item.status in {"queued", "waiting", "downloading", "paused"}
         )
         if active_count <= 0:
+            self.cancel_all_requested.emit()
             return
-        reply = QMessageBox.question(
-            self,
-            "Cancel all downloads",
-            f"Cancel {active_count} active or queued download{'s' if active_count != 1 else ''}?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        if reply == QMessageBox.Yes:
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Cancel all downloads")
+        msg.setText(f"Cancel {active_count} active or queued download{'s' if active_count != 1 else ''}?")
+        msg.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        msg.setDefaultButton(QMessageBox.No)
+        if msg.exec() == QMessageBox.Yes:
+            self.cancel_all_btn.setEnabled(False)
             self.cancel_all_requested.emit()
 
     def _set_filter(self, filter_key: str) -> None:
@@ -223,6 +224,7 @@ class DownloadsPage(QWidget):
             else:
                 row = DownloadRow(item, theme_name=self._theme_name)
                 row.cancel_requested.connect(self.cancel_item_requested.emit)
+                row.retry_requested.connect(self.retry_item_requested.emit)
                 row.open_path_requested.connect(self.open_path_requested.emit)
                 self._rows_by_id[item.id] = row
                 # Insert before the stretch item at the end

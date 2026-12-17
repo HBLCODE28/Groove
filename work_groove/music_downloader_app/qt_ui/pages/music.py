@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -21,6 +21,9 @@ from music_downloader_app.qt_ui.components.cards import (
 )
 from music_downloader_app.qt_ui.components.flow_grid import ResponsiveGrid
 from music_downloader_app.qt_ui.components.selection_bar import SelectionBar
+from music_downloader_app.qt_ui.icons import get_icon
+from music_downloader_app.qt_ui.theme import get_palette
+from music_downloader_app.qt_ui.thumbnails import ArtworkView
 
 
 def _clear_layout(layout) -> None:
@@ -38,6 +41,9 @@ class MusicPage(QWidget):
     """Music search results page with content-specific Artist, Album, and Song views."""
 
     result_toggled = Signal(str)
+    artist_opened = Signal(object)       # SearchResult
+    download_all_artist = Signal(object) # SearchResult
+    back_from_artist = Signal()
     clear_selection = Signal()
     review_downloads = Signal()
     retry_requested = Signal()
@@ -147,6 +153,7 @@ class MusicPage(QWidget):
             for res in artists:
                 card = ArtistCard(res, selected=res.id in selected_ids, theme_name=self._theme_name)
                 card.toggled.connect(self.result_toggled.emit)
+                card.opened.connect(self.artist_opened.emit)
                 self._widgets_by_id[res.id] = card
                 cards.append(card)
             grid.set_cards(cards)
@@ -210,6 +217,115 @@ class MusicPage(QWidget):
 
         self.content_layout.addStretch(1)
         self.selection_bar.update_count(len(selected_ids))
+
+    def show_artist_loading(self, artist: SearchResult) -> None:
+        self._widgets_by_id.clear()
+        _clear_layout(self.content_layout)
+        self.status_label.setText(f"Loading albums and singles for {artist.title}...")
+        self._add_artist_header(artist, allow_download_all=False)
+        grid = ResponsiveGrid(min_card_width=188, spacing=16)
+        grid.set_cards([SkeletonCard(width=188, thumb_height=148) for _ in range(6)])
+        self.content_layout.addWidget(grid)
+        self.content_layout.addStretch(1)
+
+    def show_artist_detail(
+        self,
+        artist: SearchResult,
+        albums: list[SearchResult],
+        singles: list[SearchResult],
+        selected_ids: set[str],
+    ) -> None:
+        self._widgets_by_id.clear()
+        _clear_layout(self.content_layout)
+        self.status_label.setText(f"{artist.title} — {len(albums)} album(s), {len(singles)} single(s)")
+        self._add_artist_header(artist, allow_download_all=True)
+
+        if albums:
+            sec = QLabel("Albums & EPs")
+            sec.setObjectName("SectionTitle")
+            self.content_layout.addWidget(sec)
+            grid = ResponsiveGrid(min_card_width=188, spacing=16)
+            cards: list[QWidget] = []
+            for res in albums:
+                card = AlbumCard(res, selected=res.id in selected_ids, theme_name=self._theme_name)
+                card.toggled.connect(self.result_toggled.emit)
+                self._widgets_by_id[res.id] = card
+                cards.append(card)
+            grid.set_cards(cards)
+            self.content_layout.addWidget(grid)
+
+        if singles:
+            sec = QLabel("Singles & Tracks")
+            sec.setObjectName("SectionTitle")
+            self.content_layout.addWidget(sec)
+            list_wrap = QVBoxLayout()
+            list_wrap.setSpacing(4)
+            for idx, res in enumerate(singles, start=1):
+                row = SongRow(idx, res, selected=res.id in selected_ids, theme_name=self._theme_name)
+                row.toggled.connect(self.result_toggled.emit)
+                self._widgets_by_id[res.id] = row
+                list_wrap.addWidget(row)
+            self.content_layout.addLayout(list_wrap)
+
+        if not albums and not singles:
+            empty = QFrame()
+            empty.setObjectName("SurfaceCard")
+            el = QVBoxLayout(empty)
+            el.setContentsMargins(20, 18, 20, 18)
+            el.addWidget(QLabel("No albums or singles were found for this artist. You can still click 'Download all' to check YouTube covers/tracks."))
+            self.content_layout.addWidget(empty)
+
+        self.content_layout.addStretch(1)
+        self.selection_bar.update_count(len(selected_ids))
+
+    def _add_artist_header(self, artist: SearchResult, *, allow_download_all: bool) -> None:
+        palette = get_palette(self._theme_name)
+
+        back_row = QHBoxLayout()
+        back_btn = QPushButton("Back to results")
+        back_btn.setObjectName("GhostButton")
+        back_btn.setCursor(Qt.PointingHandCursor)
+        back_btn.setIcon(get_icon("arrow_left", color=palette.text_secondary, size=16))
+        back_btn.setIconSize(QSize(16, 16))
+        back_btn.clicked.connect(self.back_from_artist.emit)
+        back_row.addWidget(back_btn)
+        back_row.addStretch(1)
+        self.content_layout.addLayout(back_row)
+
+        hero = QFrame()
+        hero.setObjectName("HomeHero")
+        hl = QHBoxLayout(hero)
+        hl.setContentsMargins(20, 18, 20, 18)
+        hl.setSpacing(18)
+
+        art = ArtworkView(width=96, height=96, url=artist.thumbnail_url, circle=True, placeholder_icon="user")
+        hl.addWidget(art)
+
+        col = QVBoxLayout()
+        col.setSpacing(4)
+        name_lbl = QLabel(artist.title)
+        name_lbl.setObjectName("PageTitle")
+        sub_lbl = QLabel(artist.subtitle or "Artist")
+        sub_lbl.setObjectName("Muted")
+        col.addWidget(name_lbl)
+        col.addWidget(sub_lbl)
+        if artist.description and artist.description != "No description available.":
+            desc = QLabel(artist.description)
+            desc.setObjectName("SmallMuted")
+            desc.setWordWrap(True)
+            col.addWidget(desc)
+        hl.addLayout(col, 1)
+
+        dl_all_btn = QPushButton("Download all")
+        dl_all_btn.setObjectName("PrimaryButton")
+        dl_all_btn.setCursor(Qt.PointingHandCursor)
+        dl_all_btn.setEnabled(allow_download_all)
+        dl_all_btn.setIcon(get_icon("download", color="#FFFFFF", size=16))
+        dl_all_btn.setIconSize(QSize(16, 16))
+        dl_all_btn.clicked.connect(lambda: self.download_all_artist.emit(artist))
+        hl.addWidget(dl_all_btn, 0, Qt.AlignVCenter)
+
+        self.content_layout.addWidget(hero)
 
     def update_selection(self, selected_ids: set[str], *, busy: bool = False) -> None:
         """Update selected state in place without rebuilding any cards or rows."""

@@ -24,6 +24,23 @@ class MusicMetadataService:
         self._deezer_artist_albums_cache: dict[str, list[dict]] = {}
         self._itunes_artist_albums_cache: dict[str, list[dict]] = {}
         self._external_cover_cache: dict[str, str] = {}
+        self._wiki_cache: dict[str, dict | None] = {}
+
+    def _dedup_title(self, value: str) -> str:
+        text = html.unescape(str(value or ""))
+        text = re.sub(r"\s*[-–—]\s*(single|ep)\s*$", "", text, flags=re.IGNORECASE)
+        text = re.sub(
+            r"\s*[\(\[]\s*(feat\.?|ft\.?|with|single|ep|explicit|clean|deluxe|expanded|remaster(?:ed)?|official|audio|video|lyrics?|bonus|version|edit)[^)\]]*[\)\]]",
+            " ",
+            text,
+            flags=re.IGNORECASE,
+        )
+        return self._normalize_search_text(text)
+
+    def _dedup_artist(self, value: str) -> str:
+        text = str(value or "")
+        text = re.split(r"(?:,|\bfeat\.?\b|\bft\.?\b|&|×)", text, maxsplit=1, flags=re.IGNORECASE)[0]
+        return self._normalize_search_text(text)
 
     def _normalize_search_text(self, value: str) -> str:
         text = html.unescape(str(value or ""))
@@ -374,8 +391,8 @@ class MusicMetadataService:
         seen_keys: set[tuple[str, str]] = set()
         for group in (mb_results, deezer_results, itunes_results):
             for item in group:
-                title_norm = self._normalize_search_text(item.get("title", ""))
-                artist_norm = self._normalize_search_text(item.get("_artist_name") or artist_q)
+                title_norm = self._dedup_title(item.get("title", ""))
+                artist_norm = self._dedup_artist(item.get("_artist_name") or artist_q)
                 dedup_key = (title_norm, artist_norm)
                 if not title_norm or dedup_key in seen_keys:
                     continue
@@ -550,13 +567,13 @@ class MusicMetadataService:
         seen_keys: set[tuple[str, str]] = set()
         for group in (mb_results, deezer_results, itunes_results):
             for item in group:
-                title_norm = self._normalize_search_text(item.get("title", ""))
+                title_norm = self._dedup_title(item.get("title", ""))
                 credits = ", ".join(
                     credit["artist"]["name"]
                     for credit in item.get("artist-credit", [])
                     if isinstance(credit, dict) and isinstance(credit.get("artist"), dict) and credit["artist"].get("name")
                 ) or artist_q
-                artist_norm = self._normalize_search_text(credits)
+                artist_norm = self._dedup_artist(credits)
                 dedup_key = (title_norm, artist_norm)
                 if not title_norm or dedup_key in seen_keys:
                     continue
@@ -622,7 +639,16 @@ class MusicMetadataService:
                     "_source": "deezer",
                 }
             )
-        return sorted(results, key=lambda item: item.get("first-release-date", ""))
+        deduped: list[dict] = []
+        seen_titles: set[str] = set()
+        for item in sorted(results, key=lambda item: item.get("first-release-date", "")):
+            key = self._dedup_title(item.get("title", ""))
+            if key and key in seen_titles:
+                continue
+            if key:
+                seen_titles.add(key)
+            deduped.append(item)
+        return deduped
 
     def _get_itunes_release_groups(self, itunes_artist_id: str, release_type: str) -> list[dict]:
         if itunes_artist_id not in self._itunes_artist_albums_cache:
@@ -670,7 +696,16 @@ class MusicMetadataService:
                     "_source": "itunes",
                 }
             )
-        return sorted(results, key=lambda item: item.get("first-release-date", ""))
+        deduped: list[dict] = []
+        seen_titles: set[str] = set()
+        for item in sorted(results, key=lambda item: item.get("first-release-date", "")):
+            key = self._dedup_title(item.get("title", ""))
+            if key and key in seen_titles:
+                continue
+            if key:
+                seen_titles.add(key)
+            deduped.append(item)
+        return deduped
 
     def get_release_groups_for_artist(
         self,
@@ -717,7 +752,16 @@ class MusicMetadataService:
                 if fallback_results:
                     return fallback_results
 
-        return sorted(results, key=lambda item: item.get("first-release-date", ""))
+        deduped: list[dict] = []
+        seen_titles: set[str] = set()
+        for item in sorted(results, key=lambda item: item.get("first-release-date", "")):
+            key = self._dedup_title(item.get("title", ""))
+            if key and key in seen_titles:
+                continue
+            if key:
+                seen_titles.add(key)
+            deduped.append(item)
+        return deduped
 
     def _get_deezer_album_tracks(self, deezer_album_id: str) -> list[dict]:
         try:
@@ -1462,25 +1506,42 @@ class MusicMetadataService:
             LOGGER.debug("Google cover candidate rejected %s: %s", url, exc)
             return False
 
-    def get_wikipedia_image_url(self, title: str) -> str | None:
-        """Return a public Wikipedia/Wikimedia thumbnail for an artist or band.
+    def _looks_like_music_wikipedia(self, data: dict) -> bool:
+        if not isinstance(data, dict):
+            return False
+        if str(data.get("type") or "").lower() == "disambiguation":
+            return False
+        text = f"{data.get('description') or ''} {data.get('extract') or ''}".lower()
+        if not text.strip():
+            return False
+        music_keywords = (
+            "singer", "rapper", "musician", "band", "songwriter", "musical",
+            "album", "albums", "record", "records", "music", "vocalist",
+            "guitarist", "drummer", "bassist", "pianist", "composer", "dj",
+            "producer", "hip hop", "hip-hop", "rock", "pop", "jazz", "r&b",
+            "indie", "folk", "metal", "punk", "electronic", "discography",
+            "recording artist", "duo", "trio", "quartet", "orchestra",
+        )
+        return any(word in text for word in music_keywords)
 
-        The app uses this for music search cards so song results show an artist/band
-        image instead of a random YouTube video frame. Pinterest is not used here
-        because it has no stable unauthenticated public image API for this purpose.
-        """
-        clean_title = title.strip()
+    def _get_music_wikipedia_data(self, title: str) -> dict | None:
+        clean_title = str(title or "").strip()
         if not clean_title:
             return None
+        cache_key = clean_title.lower()
+        if cache_key in self._wiki_cache:
+            return self._wiki_cache[cache_key]
 
         candidates = [
-            clean_title,
-            f"{clean_title} (band)",
             f"{clean_title} (musician)",
             f"{clean_title} (singer)",
+            f"{clean_title} (rapper)",
+            f"{clean_title} (band)",
+            f"{clean_title} (musical group)",
+            f"{clean_title} (DJ)",
+            clean_title,
         ]
         seen: set[str] = set()
-
         for candidate in candidates:
             if candidate.lower() in seen:
                 continue
@@ -1489,29 +1550,39 @@ class MusicMetadataService:
             try:
                 response = self.session.get(
                     f"https://en.wikipedia.org/api/rest_v1/page/summary/{page_name}",
-                    timeout=15,
+                    timeout=10,
                 )
                 if response.status_code != 200:
                     continue
                 data = response.json()
-                for key in ("thumbnail", "originalimage"):
-                    image = data.get(key) or {}
-                    source = image.get("source")
-                    if source:
-                        return source
+                if self._looks_like_music_wikipedia(data):
+                    self._wiki_cache[cache_key] = data
+                    return data
             except Exception as exc:
-                LOGGER.debug("Wikipedia image lookup failed for %s: %s", candidate, exc)
+                LOGGER.debug("Wikipedia summary lookup failed for %s: %s", candidate, exc)
+
+        self._wiki_cache[cache_key] = None
+        return None
+
+    def get_wikipedia_image_url(self, title: str) -> str | None:
+        """Return a music-verified Wikipedia/Wikimedia thumbnail for an artist or band."""
+        data = self._get_music_wikipedia_data(title)
+        if not data:
+            return None
+        for key in ("thumbnail", "originalimage"):
+            image = data.get(key) or {}
+            source = image.get("source")
+            if source:
+                return source
         return None
 
     def get_wikipedia_summary(self, title: str) -> str:
-        """Return a short Wikipedia summary for the requested title."""
-        try:
-            page = self.wiki.page(title)
-            if not page.exists():
-                return "No description available."
-            summary = page.summary.strip()
-            return summary[:320] + ("..." if len(summary) > 320 else "")
-        except Exception as exc:
-            LOGGER.debug("Wikipedia lookup failed for %s: %s", title, exc)
+        """Return a short music-verified Wikipedia summary for the requested artist."""
+        data = self._get_music_wikipedia_data(title)
+        if not data:
             return "No description available."
+        summary = str(data.get("extract") or "").strip()
+        if not summary:
+            return "No description available."
+        return summary[:320] + ("..." if len(summary) > 320 else "")
 

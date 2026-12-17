@@ -78,7 +78,9 @@ class _SelectableCardBase(QFrame):
 
 
 class ArtistCard(_SelectableCardBase):
-    """Spotify-inspired artist card with circular portrait and clean metadata."""
+    """Spotify-inspired artist card with circular portrait. Clicking opens artist albums."""
+
+    opened = Signal(object)
 
     def __init__(self, result: SearchResult, selected: bool = False, theme_name: str = "dark", parent: QWidget | None = None) -> None:
         super().__init__(result, selected, theme_name, parent)
@@ -125,6 +127,13 @@ class ArtistCard(_SelectableCardBase):
             self.setToolTip(f"{result.title}\n{result.subtitle}")
 
         self.set_selected(selected)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.opened.emit(self.result)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class AlbumCard(_SelectableCardBase):

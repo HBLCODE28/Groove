@@ -15,6 +15,7 @@ class DownloadRow(QFrame):
     """In-place updatable download queue item row."""
 
     cancel_requested = Signal(str)
+    retry_requested = Signal(str)
     open_path_requested = Signal(str)
 
     def __init__(self, item: DownloadQueueItem, theme_name: str = "dark", parent: QWidget | None = None) -> None:
@@ -91,6 +92,11 @@ class DownloadRow(QFrame):
         self.open_folder_btn.setVisible(False)
         self.open_folder_btn.clicked.connect(self._on_open_folder)
 
+        self.retry_btn = QPushButton("Retry")
+        self.retry_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_btn.setVisible(False)
+        self.retry_btn.clicked.connect(lambda: self.retry_requested.emit(self.item_id))
+
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("DangerButton")
         self.cancel_btn.setCursor(Qt.PointingHandCursor)
@@ -98,6 +104,7 @@ class DownloadRow(QFrame):
 
         actions.addWidget(self.open_file_btn)
         actions.addWidget(self.open_folder_btn)
+        actions.addWidget(self.retry_btn)
         actions.addWidget(self.cancel_btn)
         root.addLayout(actions)
 
@@ -144,6 +151,11 @@ class DownloadRow(QFrame):
         can_cancel = status in {"queued", "waiting", "downloading", "paused"}
         self.cancel_btn.setVisible(can_cancel)
         self.cancel_btn.setEnabled(can_cancel)
+
+        can_retry = status in {"failed", "canceled"}
+        self.retry_btn.setVisible(can_retry)
+        self.retry_btn.setIcon(get_icon("refresh", color=palette.text_primary, size=14))
+        self.retry_btn.setIconSize(QSize(14, 14))
 
         existing_files = [str(p) for p in (item.output_paths or []) if Path(p).exists()]
         self._primary_file = existing_files[0] if existing_files else None

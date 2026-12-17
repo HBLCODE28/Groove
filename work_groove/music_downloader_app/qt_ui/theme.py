@@ -542,8 +542,12 @@ QListWidget::item:hover {{
     background-color: {p.hover_bg};
 }}
 
-QDialog {{
+QDialog, QMessageBox {{
     background-color: {p.content_bg};
+    color: {p.text_primary};
+}}
+
+QMessageBox QLabel {{
     color: {p.text_primary};
 }}
 

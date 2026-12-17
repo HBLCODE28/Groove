@@ -9,11 +9,17 @@ from pathlib import Path
 
 from music_downloader_app.models import DownloadQueueItem, QueueSnapshot, SearchResult, SettingsData
 from music_downloader_app.services.musicbrainz import MusicMetadataService
-from music_downloader_app.services.youtube import DownloadCanceledError, YouTubeService, safe_name
+from music_downloader_app.services.youtube import (
+    DownloadCanceledError,
+    NoVerifiedMatchError,
+    YouTubeService,
+    safe_name,
+)
 
 LOGGER = logging.getLogger(__name__)
 
 QueueListener = Callable[[QueueSnapshot], None]
+TrackNotFoundHandler = Callable[[str, str, str], tuple[str, str | None]]
 
 
 _SKIP_RELEASE_WORDS = (
@@ -90,11 +96,13 @@ class DownloadService:
         youtube_service: YouTubeService,
         settings: SettingsData,
         listener: QueueListener | None = None,
+        track_not_found_handler: TrackNotFoundHandler | None = None,
     ) -> None:
         self.metadata_service = metadata_service
         self.youtube_service = youtube_service
         self.settings = settings
         self.listener = listener
+        self.track_not_found_handler = track_not_found_handler
         self.items: list[DownloadQueueItem] = []
         self.active_item_id: str | None = None
         self.paused = False
@@ -187,6 +195,22 @@ class DownloadService:
 
         self._emit_snapshot()
 
+    def retry_item(self, item_id: str) -> None:
+        """Re-queue a failed or canceled item."""
+        item = self._find_item(item_id)
+        if not item or item.status not in {"failed", "canceled"}:
+            return
+        item.cancel_requested = False
+        item.status = "queued"
+        item.progress = 0.0
+        item.status_message = "Queued (retry)"
+        item.detail_message = ""
+        item.error_message = None
+        self._cancel_events[item.id] = threading.Event()
+        with self._pause_condition:
+            self._pause_condition.notify_all()
+        self._emit_snapshot()
+
     def cancel_all(self) -> None:
         """Cancel every item that is not already finished."""
         for item in self.items:
@@ -204,7 +228,7 @@ class DownloadService:
                 item.detail_message = "Removed from queue."
             elif item.status == "downloading":
                 item.status_message = "Canceling"
-                item.detail_message = "Stopping after the current yt-dlp/ffmpeg step."
+                item.detail_message = "Stopping active download..."
 
         with self._pause_condition:
             self.paused = False
@@ -352,11 +376,13 @@ class DownloadService:
         include_suspicious = bool(item.source.raw_data.get("_include_suspicious_releases"))
         releases: list[dict] = []
         for release_type in ("album", "ep", "single"):
+            self._check_canceled(item)
             for release in self.metadata_service.get_release_groups_for_artist(
                 artist["id"],
                 release_type,
                 fallback_ids=fallback_ids,
             ):
+                self._check_canceled(item)
                 release = dict(release)
                 release["_requested_type"] = release_type
                 if not self._should_skip_release(release, include_suspicious=include_suspicious):
@@ -428,6 +454,60 @@ class DownloadService:
             item.progress = (item.completed_steps / item.total_steps) * 100
             self._emit_snapshot()
 
+    def _download_media_with_fallback(
+        self,
+        item: DownloadQueueItem,
+        *,
+        artist_name: str,
+        track_title: str,
+        query: str,
+        cancel_event: threading.Event,
+        **kwargs,
+    ) -> Path | None:
+        """Download a track and offer interactive Retry / Skip when no verified match is found."""
+        current_query = query
+        relaxed = False
+        while True:
+            self._check_canceled(item)
+            try:
+                return self.youtube_service.download_media(
+                    query=current_query,
+                    relaxed=relaxed,
+                    cancel_event=cancel_event,
+                    **kwargs,
+                )
+            except NoVerifiedMatchError:
+                self._check_canceled(item)
+                if not self.track_not_found_handler:
+                    raise
+                item.status_message = "Waiting for action"
+                item.detail_message = f"No verified YouTube match for: {track_title}"
+                self._emit_snapshot()
+                action, custom_query = self.track_not_found_handler(
+                    artist_name,
+                    track_title,
+                    f"{artist_name} {track_title}".strip(),
+                )
+                self._check_canceled(item)
+                if action == "skip":
+                    item.detail_message = f"Skipped (no match): {track_title}"
+                    self._emit_snapshot()
+                    return None
+                if action == "cancel":
+                    raise DownloadCanceledError("Download canceled.")
+                # Retry with alternative/relaxed search or user-supplied query/URL
+                relaxed = True
+                if custom_query and custom_query.strip():
+                    current_query = custom_query.strip()
+                else:
+                    current_query = f"{artist_name} {track_title}".strip()
+                if current_query.startswith(("http://", "https://")):
+                    kwargs["expected_title"] = None
+                    kwargs["expected_artist"] = None
+                item.status_message = "Retrying with alternative search"
+                item.detail_message = f"Searching: {current_query}"
+                self._emit_snapshot()
+
     def _download_single_release(
         self,
         item: DownloadQueueItem,
@@ -459,7 +539,10 @@ class DownloadService:
             self._emit_snapshot()
             return
 
-        output_path = self.youtube_service.download_media(
+        output_path = self._download_media_with_fallback(
+            item,
+            artist_name=artist_name,
+            track_title=title,
             query=self._track_search_query(artist_name, title),
             output_no_ext=self._unique_output_no_ext(folder, title, self._media_format_for_item(item)),
             quality=self.settings.mp3_quality,
@@ -481,7 +564,8 @@ class DownloadService:
             ),
             cancel_event=cancel_event,
         )
-        item.output_paths.append(output_path)
+        if output_path is not None:
+            item.output_paths.append(output_path)
 
     def _download_album(self, item: DownloadQueueItem, cancel_event: threading.Event) -> None:
         album = item.source.raw_data
@@ -503,7 +587,9 @@ class DownloadService:
         release_total: int | None = None,
     ) -> set[str]:
         album_title = album.get("title", item.source.title)
+        self._check_canceled(item)
         tracks = self.metadata_service.get_tracks_from_release_group(album["id"])
+        self._check_canceled(item)
         if not tracks:
             item.detail_message = f"Skipped empty release: {album_title}"
             self._emit_snapshot()
@@ -518,6 +604,7 @@ class DownloadService:
             artist_name=artist_name,
             release_group_id=album.get("id"),
         )
+        self._check_canceled(item)
         if not cover_url:
             # Do not use the first YouTube track thumbnail as an album cover.
             # It can be wrong and then every song in the album gets that image.
@@ -560,7 +647,10 @@ class DownloadService:
             length_ms = track.get("length_ms") or 0
             expected_duration_seconds = int(length_ms / 1000) if isinstance(length_ms, (int, float)) and length_ms else None
 
-            output_path = self.youtube_service.download_media(
+            output_path = self._download_media_with_fallback(
+                item,
+                artist_name=artist_name,
+                track_title=track_title,
                 query=self._track_search_query(artist_name, track_title),
                 output_no_ext=self._unique_output_no_ext(folder, track_title, self._media_format_for_item(item)),
                 quality=self.settings.mp3_quality,
@@ -595,11 +685,12 @@ class DownloadService:
                 ),
                 cancel_event=cancel_event,
             )
-            item.output_paths.append(output_path)
-            if self.youtube_service.last_downloaded_url:
-                used_youtube_urls.add(self.youtube_service.last_downloaded_url)
-            downloaded_keys.add(track_key)
-            seen_tracks.add(track_key)
+            if output_path is not None:
+                item.output_paths.append(output_path)
+                if self.youtube_service.last_downloaded_url:
+                    used_youtube_urls.add(self.youtube_service.last_downloaded_url)
+                downloaded_keys.add(track_key)
+                seen_tracks.add(track_key)
 
             if release_total is None:
                 item.completed_steps = index
@@ -744,7 +835,10 @@ class DownloadService:
             release_group_id = release_group.get("id") or first_release.get("id")
 
         direct_url = song.get("_youtube_url")
-        output_path = self.youtube_service.download_media(
+        output_path = self._download_media_with_fallback(
+            item,
+            artist_name=artist_name,
+            track_title=title,
             query=direct_url or self._track_search_query(artist_name, title),
             output_no_ext=self._unique_output_no_ext(folder, title, self._media_format_for_item(item)),
             quality=self.settings.mp3_quality,
@@ -767,7 +861,8 @@ class DownloadService:
             ),
             cancel_event=cancel_event,
         )
-        item.output_paths.append(output_path)
+        if output_path is not None:
+            item.output_paths.append(output_path)
         item.completed_steps = 1
         item.total_steps = 1
 

@@ -34,6 +34,7 @@ from music_downloader_app.qt_ui.components.sidebar import Sidebar
 from music_downloader_app.qt_ui.components.toast import ToastNotification
 from music_downloader_app.qt_ui.dialogs.download_preview import DownloadPreviewDialog
 from music_downloader_app.qt_ui.dialogs.suspicious_releases import SuspiciousReleaseDialog
+from music_downloader_app.qt_ui.dialogs.track_not_found import TrackNotFoundDialog
 from music_downloader_app.qt_ui.pages.downloads import DownloadsPage
 from music_downloader_app.qt_ui.pages.history import HistoryPage
 from music_downloader_app.qt_ui.pages.home import HomePage
@@ -126,16 +127,21 @@ class MusicDownloaderQtApp(QMainWindow):
             youtube_service=self.youtube_service,
             settings=self.settings,
             listener=lambda snapshot: self.event_queue.put(("queue", snapshot)),
+            track_not_found_handler=self._prompt_track_not_found_from_worker,
         )
 
         self.current_screen = "home"
         self.last_music_mode = "artist"
         self.search_results: list[SearchResult] = []
+        self.artist_detail_artist: SearchResult | None = None
+        self.artist_detail_results: list[SearchResult] = []
         self.selected_ids: set[str] = set()
         self.video_results: list[SearchResult] = []
         self.selected_video_ids: set[str] = set()
         self._recorded_completed_ids: set[str] = {entry.id for entry in self.history_service.load_history()}
         self._review_busy = False
+        self._pending_track_prompt_event: threading.Event | None = None
+        self._pending_track_prompt_result: tuple[str, str | None] = ("skip", None)
 
         self.root = QWidget()
         self.root.setObjectName("AppRoot")
@@ -231,6 +237,9 @@ class MusicDownloaderQtApp(QMainWindow):
         self.home_page.open_path.connect(self.open_local_path)
 
         self.music_page.result_toggled.connect(self.toggle_result)
+        self.music_page.artist_opened.connect(self.open_artist_detail)
+        self.music_page.download_all_artist.connect(self.download_all_for_artist)
+        self.music_page.back_from_artist.connect(self.close_artist_detail)
         self.music_page.clear_selection.connect(self.clear_music_selection)
         self.music_page.review_downloads.connect(self.add_selected_results_to_queue)
         self.music_page.retry_requested.connect(self.start_search)
@@ -242,8 +251,9 @@ class MusicDownloaderQtApp(QMainWindow):
 
         self.downloads_page.pause_requested.connect(self.download_service.pause_queue)
         self.downloads_page.resume_requested.connect(self.download_service.resume_queue)
-        self.downloads_page.cancel_all_requested.connect(self.download_service.cancel_all)
-        self.downloads_page.cancel_item_requested.connect(self.download_service.cancel_item)
+        self.downloads_page.cancel_all_requested.connect(self._cancel_all_downloads)
+        self.downloads_page.cancel_item_requested.connect(self._cancel_single_download)
+        self.downloads_page.retry_item_requested.connect(self._retry_single_download)
         self.downloads_page.open_folder_requested.connect(self.open_downloads_folder)
         self.downloads_page.open_path_requested.connect(self.open_local_path)
 
@@ -365,6 +375,8 @@ class MusicDownloaderQtApp(QMainWindow):
             return
 
         self.show_screen("music")
+        self.artist_detail_artist = None
+        self.artist_detail_results = []
         self.header.set_searching(True)
         self.selected_ids.clear()
         self.music_page.selection_bar.update_count(0)
@@ -627,6 +639,96 @@ class MusicDownloaderQtApp(QMainWindow):
         value = re.sub(r"[^\w]+", "", value).replace("_", "")
         return value.strip()
 
+    # ── Artist Detail View ──────────────────────────────────────────────
+
+    def open_artist_detail(self, artist: SearchResult) -> None:
+        self.artist_detail_artist = artist
+        self.artist_detail_results = []
+        self.selected_ids.clear()
+        self.music_page.selection_bar.update_count(0)
+        self.music_page.show_artist_loading(artist)
+        threading.Thread(target=self._load_artist_catalog_worker, args=(artist,), daemon=True).start()
+
+    def _load_artist_catalog_worker(self, artist: SearchResult) -> None:
+        try:
+            artist_name = artist.title
+            fallback_ids = self._artist_fallback_ids(artist.raw_data)
+            album_results: list[SearchResult] = []
+            single_results: list[SearchResult] = []
+
+            if artist.musicbrainz_id and not str(artist.musicbrainz_id).startswith("youtube:"):
+                for release_type in ("album", "ep"):
+                    for rel in self.metadata_service.get_release_groups_for_artist(
+                        artist.musicbrainz_id, release_type, fallback_ids=fallback_ids
+                    ):
+                        rel_copy = dict(rel)
+                        rel_copy["_requested_type"] = release_type
+                        rel_copy["_artist_name"] = artist_name
+                        rel_copy["_media_format"] = "mp3"
+                        cover = rel_copy.get("_cover_url") or self.metadata_service.get_cover_url(rel_copy.get("id", ""))
+                        album_results.append(
+                            SearchResult(
+                                id=uuid4().hex,
+                                result_type="Album",
+                                title=str(rel_copy.get("title") or "Unknown Album"),
+                                subtitle=f"{artist_name} - {rel_copy.get('first-release-date') or 'Unknown date'}",
+                                description=release_type.upper(),
+                                metadata_lines=[],
+                                thumbnail_url=cover or artist.thumbnail_url,
+                                artist_name=artist_name,
+                                musicbrainz_id=rel_copy.get("id"),
+                                raw_data=rel_copy,
+                            )
+                        )
+
+                for rel in self.metadata_service.get_release_groups_for_artist(
+                    artist.musicbrainz_id, "single", fallback_ids=fallback_ids
+                ):
+                    rel_copy = dict(rel)
+                    rel_copy["_requested_type"] = "single"
+                    rel_copy["_media_format"] = "mp3"
+                    title = clean_track_title(str(rel_copy.get("title") or "Unknown Single"), artist_name)
+                    rel_copy["_clean_title"] = title
+                    cover = rel_copy.get("_cover_url") or self.metadata_service.get_cover_url(rel_copy.get("id", ""))
+                    single_results.append(
+                        SearchResult(
+                            id=uuid4().hex,
+                            result_type="Song",
+                            title=title,
+                            subtitle=f"{artist_name} - {rel_copy.get('first-release-date') or ''}".strip(" -"),
+                            description="Single",
+                            metadata_lines=[],
+                            thumbnail_url=cover or artist.thumbnail_url,
+                            artist_name=artist_name,
+                            musicbrainz_id=rel_copy.get("id"),
+                            raw_data={
+                                "id": rel_copy.get("id"),
+                                "title": title,
+                                "_clean_title": title,
+                                "_media_format": "mp3",
+                                "_cover_url": cover,
+                                "releases": [{"id": rel_copy.get("id"), "title": title, "date": rel_copy.get("first-release-date")}],
+                            },
+                        )
+                    )
+
+            for yt_track in list(artist.raw_data.get("_youtube_tracks") or []):
+                single_results.append(self._build_youtube_song_result(yt_track, artist_name))
+
+            self.event_queue.put(("artist_catalog_ready", (artist, album_results, single_results)))
+        except Exception as exc:
+            self.logger.exception("Failed loading artist catalog for %s: %s", artist.title, exc)
+            self.event_queue.put(("artist_catalog_error", (artist, str(exc))))
+
+    def close_artist_detail(self) -> None:
+        self.artist_detail_artist = None
+        self.artist_detail_results = []
+        self.selected_ids.clear()
+        self.music_page.set_results(self.search_results, self.selected_ids, self.last_music_mode)
+
+    def download_all_for_artist(self, artist: SearchResult) -> None:
+        self._start_music_review_preparation([artist], scan_suspicious=True)
+
     # ── In-place Selection ──────────────────────────────────────────────
 
     def toggle_result(self, result_id: str) -> None:
@@ -796,7 +898,8 @@ class MusicDownloaderQtApp(QMainWindow):
             QApplication.restoreOverrideCursor()
 
     def add_selected_results_to_queue(self) -> None:
-        selected = [r for r in self.search_results if r.id in self.selected_ids]
+        active_pool = self.artist_detail_results if self.artist_detail_artist is not None else self.search_results
+        selected = [r for r in active_pool if r.id in self.selected_ids]
         if not selected:
             self.toast.show_message("Select at least one result first.", kind="warning")
             return
@@ -889,6 +992,38 @@ class MusicDownloaderQtApp(QMainWindow):
         self.show_screen("downloads")
 
     # ── Queue, History, Settings, Files ─────────────────────────────────
+
+    def _cancel_all_downloads(self) -> None:
+        if self._pending_track_prompt_event is not None:
+            self._pending_track_prompt_result = ("cancel", None)
+            self._pending_track_prompt_event.set()
+        self.download_service.cancel_all()
+        self.toast.show_message("Canceling downloads...", kind="info")
+
+    def _cancel_single_download(self, item_id: str) -> None:
+        if self._pending_track_prompt_event is not None:
+            self._pending_track_prompt_result = ("cancel", None)
+            self._pending_track_prompt_event.set()
+        self.download_service.cancel_item(item_id)
+
+    def _retry_single_download(self, item_id: str) -> None:
+        self.download_service.retry_item(item_id)
+        self.toast.show_message("Re-queued item for retry.", kind="info")
+
+    def _prompt_track_not_found_from_worker(
+        self,
+        artist_name: str,
+        track_title: str,
+        suggested_query: str,
+    ) -> tuple[str, str | None]:
+        """Block the worker thread safely until the UI thread resolves Retry/Skip/Cancel."""
+        wait_event = threading.Event()
+        self._pending_track_prompt_event = wait_event
+        self._pending_track_prompt_result = ("skip", None)
+        self.event_queue.put(("track_not_found", (artist_name, track_title, suggested_query, wait_event)))
+        wait_event.wait()
+        self._pending_track_prompt_event = None
+        return self._pending_track_prompt_result
 
     def _apply_queue_snapshot(self, snapshot: QueueSnapshot) -> None:
         pending_active = sum(
@@ -985,6 +1120,25 @@ class MusicDownloaderQtApp(QMainWindow):
             elif event_type == "music_review_error":
                 self._set_music_review_busy(False)
                 QMessageBox.warning(self, "Could not prepare list", str(payload))
+            elif event_type == "artist_catalog_ready":
+                artist, albums, singles = payload  # type: ignore[misc]
+                if self.artist_detail_artist and self.artist_detail_artist.id == artist.id:
+                    self.artist_detail_results = list(albums) + list(singles)
+                    self.selected_ids.clear()
+                    self.music_page.show_artist_detail(artist, albums, singles, self.selected_ids)
+            elif event_type == "artist_catalog_error":
+                artist, err_msg = payload  # type: ignore[misc]
+                if self.artist_detail_artist and self.artist_detail_artist.id == artist.id:
+                    self.toast.show_message(f"Could not load catalog for {artist.title}.", kind="error")
+                    self.music_page.show_artist_detail(artist, [], [], self.selected_ids)
+            elif event_type == "track_not_found":
+                artist_name, track_title, suggested_query, wait_event = payload  # type: ignore[misc]
+                dialog = TrackNotFoundDialog(artist_name, track_title, suggested_query, self)
+                if dialog.exec() == QDialog.Accepted:
+                    self._pending_track_prompt_result = (dialog.action, dialog.custom_query)
+                else:
+                    self._pending_track_prompt_result = ("skip", None)
+                wait_event.set()
             elif event_type == "queue" and isinstance(payload, QueueSnapshot):
                 self._apply_queue_snapshot(payload)
 
