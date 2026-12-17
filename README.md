@@ -4,12 +4,13 @@
 
 ## Features
 
-- **Unified search:** Search artists, albums, tracks, and videos before adding them to your queue, with metadata enrichment via MusicBrainz and Wikipedia.
-- **Spotify workflow:** Dedicated screen for browsing and queueing tracks from Spotify links/playlists.
-- **Download queue management:** Review, reorder, monitor progress, and remove items from the active queue.
-- **Separate MP3 & MP4 flows:** Download audio tracks as MP3 or videos as MP4 using `yt-dlp` and `FFmpeg`.
+- **Modern desktop media shell:** Persistent left sidebar, top search header with pill filters (`Artists`, `Albums`, `Songs`, `Videos`), and a persistent bottom download activity bar with dark and light themes.
+- **Multi-source music search:** Recognizes mainstream and independent/small artists across MusicBrainz, Deezer, Apple iTunes, and YouTube fallback, with content-specific Artist cards, Album artwork grids, and compact Song lists.
+- **YouTube video grid:** Responsive 16:9 video cards with duration overlays, channel info, and view counts, queued as MP4 files.
+- **Download review & queue manager:** Track-level review dialog, cover/unreleased release confirmation, in-place progress updates, pause/resume/cancel controls, and local download history.
+- **Separate MP3 & MP4 flows:** Downloads audio tracks as MP3 or videos as MP4 using `yt-dlp` and `FFmpeg`.
 - **Automatic artwork & tagging:** Fetches album cover art and embeds artwork and ID3 metadata into downloaded MP3 files.
-- **Customizable settings:** Configure output folders, download preferences, and application behavior from the Settings screen.
+- **Customizable settings:** Grouped Appearance, Audio, Video, and Storage settings saved locally.
 - **Windows packaging:** Includes scripts to bundle a standalone `.exe` (PyInstaller) and a Windows installer (Inno Setup 6).
 
 ## Tech Stack
@@ -31,14 +32,15 @@
     ├── music_downloader_app/
     │   ├── app.py / qt_app.py       # Application bootstrap & Qt window
     │   ├── config.py / models.py    # Configuration and data models
-    │   ├── services/                # YouTube, MusicBrainz, downloads, settings
-    │   └── ui/                      # Search, Spotify, Downloads, Settings screens & theme
+    │   ├── services/                # YouTube, MusicBrainz/Deezer/iTunes, downloads, history, settings
+    │   ├── qt_ui/                   # PySide6 theme, SVG icons, thumbnail cache, components, pages, dialogs
+    │   └── ui/                      # Legacy Tkinter modules
     ├── assets/                      # Application icons
     ├── installer/Groove.iss         # Inno Setup installer script
     ├── vendor/ffmpeg/bin/           # Place ffmpeg.exe here for bundled builds
     ├── run_dev.bat                  # Local development launcher
-    ├── build_exe.bat / .ps1         # Standalone executable build scripts
-    └── build_installer.bat / .ps1   # Windows installer build scripts
+    ├── build_exe.bat                # Standalone executable build script
+    └── build_installer.bat          # Windows installer build script
 ```
 
 ## Getting Started (Windows)

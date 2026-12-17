@@ -74,3 +74,28 @@ class QueueSnapshot:
     overall_progress: float
     summary_message: str
 
+
+@dataclass(slots=True)
+class HistoryEntry:
+    id: str
+    title: str
+    artist_or_channel: str
+    media_format: MediaFormat
+    completed_at: str
+    output_paths: list[str] = field(default_factory=list)
+    destination_folder: str = ""
+    thumbnail_url: str | None = None
+    result_type: str = "Song"
+
+
+@dataclass(slots=True)
+class RecentSearch:
+    mode: str  # "artist" | "album" | "song" | "video"
+    artist: str = ""
+    album: str = ""
+    song: str = ""
+    query: str = ""
+    timestamp: str = ""
+    label: str = ""
+
+
