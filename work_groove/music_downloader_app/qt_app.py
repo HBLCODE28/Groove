@@ -46,6 +46,7 @@ from music_downloader_app.qt_ui.theme import build_stylesheet
 from music_downloader_app.services.artist_cache import ArtistCacheService, DailySearchCache
 from music_downloader_app.services.downloads import DownloadService
 from music_downloader_app.services.history import HistoryService
+from music_downloader_app.services.library_scanner import LocalLibraryScanner
 from music_downloader_app.services.musicbrainz import MusicMetadataService
 from music_downloader_app.services.playlist_import import PlaylistImportService
 from music_downloader_app.services.settings import SettingsService
@@ -433,6 +434,7 @@ class MusicDownloaderQtApp(QMainWindow):
             self.header.set_searching(False)
             self._end_loading()
             self.search_results = list(cached)
+            self._annotate_results_ownership(self.search_results)
             self.selected_ids.clear()
             self.music_page.set_results(self.search_results, self.selected_ids, filters.mode)
             return
@@ -736,7 +738,8 @@ class MusicDownloaderQtApp(QMainWindow):
                 self.artist_detail_artist = artist
             self.artist_detail_albums = list(cached_albums)
             self.artist_detail_singles = list(cached_singles)
-            self.artist_detail_results = list(cached_albums) + list(cached_singles)
+            self._annotate_artist_catalog_ownership(artist.title, self.artist_detail_albums, self.artist_detail_singles)
+            self.artist_detail_results = list(self.artist_detail_albums) + list(self.artist_detail_singles)
             self.music_page.show_artist_detail(
                 artist,
                 self.artist_detail_albums,
@@ -910,6 +913,7 @@ class MusicDownloaderQtApp(QMainWindow):
         )
         if cached_tracks:
             self.album_detail_tracks = list(cached_tracks)
+            self._annotate_results_ownership(self.album_detail_tracks, default_artist=album.artist_name or "")
             self.music_page.show_album_detail(
                 album,
                 self.album_detail_tracks,
@@ -984,11 +988,54 @@ class MusicDownloaderQtApp(QMainWindow):
             self.logger.exception("Failed loading album tracks for %s: %s", album.title, exc)
             self.event_queue.put(("album_tracks_error", (album, str(exc))))
 
+    def _annotate_artist_catalog_ownership(
+        self,
+        artist_name: str,
+        albums: list[SearchResult],
+        singles: list[SearchResult],
+    ) -> None:
+        lib = LocalLibraryScanner.scan_artist(self.settings.download_folder, artist_name)
+        for alb in albums:
+            owned, count = lib.album_status(alb.title)
+            alb.raw_data["_owned"] = owned
+            alb.raw_data["_owned_count"] = count
+        for sng in singles:
+            sng.raw_data["_owned"] = lib.has_track(sng.title)
+
+    def _annotate_results_ownership(
+        self,
+        results: list[SearchResult],
+        *,
+        default_artist: str = "",
+    ) -> None:
+        libs_by_artist: dict[str, object] = {}
+        for res in results:
+            if res.result_type not in {"Album", "Song"}:
+                continue
+            artist_name = (res.artist_name or default_artist or "").strip()
+            if not artist_name:
+                continue
+            key = artist_name.casefold()
+            if key not in libs_by_artist:
+                libs_by_artist[key] = LocalLibraryScanner.scan_artist(self.settings.download_folder, artist_name)
+            lib = libs_by_artist[key]
+            if res.result_type == "Album":
+                owned, count = lib.album_status(res.title)  # type: ignore[attr-defined]
+                res.raw_data["_owned"] = owned
+                res.raw_data["_owned_count"] = count
+            else:
+                res.raw_data["_owned"] = lib.has_track(res.title)  # type: ignore[attr-defined]
+
     def close_album_detail(self) -> None:
         self.album_detail_album = None
         self.album_detail_tracks = []
         self.selected_ids.clear()
         if self.artist_detail_artist is not None:
+            self._annotate_artist_catalog_ownership(
+                self.artist_detail_artist.title,
+                self.artist_detail_albums,
+                self.artist_detail_singles,
+            )
             self.music_page.show_artist_detail(
                 self.artist_detail_artist,
                 self.artist_detail_albums,
@@ -1565,6 +1612,7 @@ class MusicDownloaderQtApp(QMainWindow):
                 self._end_loading()
                 mode, results = payload if isinstance(payload, tuple) else ("artist", [])
                 self.search_results = results if isinstance(results, list) else []
+                self._annotate_results_ownership(self.search_results)
                 self.selected_ids.clear()
                 self.music_page.set_results(self.search_results, self.selected_ids, mode)
             elif event_type == "search_error":
@@ -1603,7 +1651,12 @@ class MusicDownloaderQtApp(QMainWindow):
                     else:
                         self.artist_detail_albums = list(albums)
                         self.artist_detail_singles = list(singles)
-                        self.artist_detail_results = list(albums) + list(singles)
+                        self._annotate_artist_catalog_ownership(
+                            artist.title,
+                            self.artist_detail_albums,
+                            self.artist_detail_singles,
+                        )
+                        self.artist_detail_results = list(self.artist_detail_albums) + list(self.artist_detail_singles)
                         self.selected_ids.clear()
                         self.music_page.show_artist_detail(
                             artist,
@@ -1631,6 +1684,7 @@ class MusicDownloaderQtApp(QMainWindow):
                 album, tracks = payload  # type: ignore[misc]
                 if self.album_detail_album and self.album_detail_album.id == album.id:
                     self.album_detail_tracks = list(tracks)
+                    self._annotate_results_ownership(self.album_detail_tracks, default_artist=album.artist_name or "")
                     self.selected_ids.clear()
                     self.music_page.show_album_detail(
                         album,
@@ -1656,6 +1710,7 @@ class MusicDownloaderQtApp(QMainWindow):
                 playlist_header, tracks = payload  # type: ignore[misc]
                 self.album_detail_album = playlist_header
                 self.album_detail_tracks = list(tracks)
+                self._annotate_results_ownership(self.album_detail_tracks)
                 self.selected_ids.clear()
                 self.music_page.show_album_detail(
                     playlist_header,

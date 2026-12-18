@@ -463,6 +463,16 @@ QLabel#StatusPill {{
     font-weight: 700;
 }}
 
+QLabel#OwnedPill {{
+    background-color: rgba(34, 197, 94, 42);
+    color: #4ADE80;
+    border: 1px solid rgba(34, 197, 94, 115);
+    border-radius: 7px;
+    padding: 2px 8px;
+    font-size: 8pt;
+    font-weight: 700;
+}}
+
 QLabel#DurationOverlay {{
     background-color: {p.overlay_bg};
     color: #F5F5F5;

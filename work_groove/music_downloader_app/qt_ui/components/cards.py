@@ -365,6 +365,14 @@ class AlbumCard(_SelectableCardBase):
             desc_lbl.setText(_elide(desc_lbl, result.description, 160))
             layout.addWidget(desc_lbl)
 
+        if result.raw_data.get("_owned"):
+            owned_count = int(result.raw_data.get("_owned_count") or 0)
+            badge_text = f"In library ({owned_count})" if owned_count > 0 else "In library"
+            owned_pill = QLabel(badge_text)
+            owned_pill.setObjectName("OwnedPill")
+            owned_pill.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            layout.addWidget(owned_pill, 0, Qt.AlignLeft)
+
         self.setToolTip(f"{result.title}\nClick to view tracks • Click '+' to select full album")
         self.set_selected(selected)
 
@@ -435,6 +443,12 @@ class SongRow(_SelectableCardBase):
         album_lbl.setObjectName("SmallMuted")
         album_lbl.setToolTip(album_title or "Single")
         row.addWidget(album_lbl, 2)
+
+        if result.raw_data.get("_owned"):
+            owned_pill = QLabel("Downloaded")
+            owned_pill.setObjectName("OwnedPill")
+            owned_pill.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            row.addWidget(owned_pill)
 
         duration = ""
         if " - " in (result.subtitle or ""):
