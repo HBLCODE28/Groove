@@ -537,7 +537,7 @@ class DownloadService:
                     **kwargs,
                 )
                 if output_path is not None and synced_lrc and kwargs.get("media_format") == "mp3":
-                    self.lyrics_service.save_lrc_for_mp3(output_path, synced_lrc, subfolder="Subtitles")
+                    self.lyrics_service.save_srt_for_mp3(output_path, synced_lrc, subfolder="Subtitles")
                 return output_path
             except NoVerifiedMatchError:
                 self._check_canceled(item)

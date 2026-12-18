@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from pathlib import Path
 
@@ -116,13 +117,89 @@ class LyricsService:
         )
         return plain
 
+    _LRC_TIMESTAMP_RE = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
+
+    @classmethod
+    def lrc_to_srt(cls, synced_lyrics: str, default_last_duration_ms: int = 5000) -> str | None:
+        """Convert LRC-formatted synced lyrics into SubRip (.srt) text for VLC."""
+        raw = str(synced_lyrics or "").strip()
+        if not raw:
+            return None
+
+        events: list[tuple[int, str]] = []
+        for line in raw.splitlines():
+            matches = list(cls._LRC_TIMESTAMP_RE.finditer(line))
+            if not matches:
+                continue
+            lyric_text = cls._LRC_TIMESTAMP_RE.sub("", line).strip()
+            for match in matches:
+                minutes = int(match.group(1))
+                seconds = int(match.group(2))
+                frac = match.group(3) or "0"
+                if len(frac) == 1:
+                    millis = int(frac) * 100
+                elif len(frac) == 2:
+                    millis = int(frac) * 10
+                else:
+                    millis = int(frac[:3])
+                start_ms = (minutes * 60 + seconds) * 1000 + millis
+                events.append((start_ms, lyric_text))
+
+        if not events:
+            return None
+
+        events.sort(key=lambda item: item[0])
+
+        def _fmt_srt_time(ms: int) -> str:
+            ms = max(0, int(ms))
+            hours, rem = divmod(ms, 3_600_000)
+            minutes, rem = divmod(rem, 60_000)
+            seconds, millis = divmod(rem, 1000)
+            return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+        blocks: list[str] = []
+        cue_index = 1
+        for i, (start_ms, text) in enumerate(events):
+            if not text:
+                continue
+            end_ms: int | None = None
+            for next_start, _next_text in events[i + 1 :]:
+                if next_start > start_ms:
+                    end_ms = next_start
+                    break
+            if end_ms is None:
+                end_ms = start_ms + max(1000, default_last_duration_ms)
+            else:
+                end_ms = max(start_ms + 400, min(end_ms, start_ms + 12_000))
+            blocks.append(f"{cue_index}\n{_fmt_srt_time(start_ms)} --> {_fmt_srt_time(end_ms)}\n{text}")
+            cue_index += 1
+
+        if not blocks:
+            return None
+        return "\n\n".join(blocks) + "\n"
+
+    @classmethod
+    def save_srt_for_mp3(cls, mp3_path: Path, synced_lyrics: str, subfolder: str = "Subtitles") -> Path | None:
+        """Convert synced LRC lyrics to .srt and save in <mp3_dir>/Subtitles/<mp3_stem>.srt.
+
+        VLC natively supports .srt and automatically scans '.\\Subtitles' on Windows.
+        """
+        srt_text = cls.lrc_to_srt(synced_lyrics)
+        if not srt_text:
+            return None
+        try:
+            target_dir = mp3_path.parent / subfolder if subfolder else mp3_path.parent
+            target_dir.mkdir(parents=True, exist_ok=True)
+            srt_path = target_dir / f"{mp3_path.stem}.srt"
+            srt_path.write_text(srt_text, encoding="utf-8-sig")
+            return srt_path
+        except Exception as exc:
+            LOGGER.debug("Failed to save .srt for %s: %s", mp3_path, exc)
+            return None
+
     @staticmethod
     def save_lrc_for_mp3(mp3_path: Path, synced_lyrics: str, subfolder: str = "Subtitles") -> Path | None:
-        """Save synced .lrc lyrics inside <mp3_dir>/Subtitles/<mp3_stem>.lrc.
-
-        VLC includes '.\\Subtitles' in its default subtitle autodetection paths on Windows,
-        so each song automatically finds its matching .lrc while keeping the album folder clean.
-        """
+        """Save synced .lrc lyrics inside <mp3_dir>/Subtitles/<mp3_stem>.lrc."""
         text = str(synced_lyrics or "").strip()
         if not text:
             return None
