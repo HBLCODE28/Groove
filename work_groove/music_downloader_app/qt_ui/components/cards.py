@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QTextLayout
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from music_downloader_app.models import SearchResult
@@ -34,6 +34,33 @@ def _format_views(view_count: object) -> str:
 def _elide(label: QLabel, text: str, max_width: int) -> str:
     fm = QFontMetrics(label.font())
     return fm.elidedText(text, Qt.ElideRight, max_width)
+
+
+def _elide_two_lines(font: QFont, text: str, max_width: int) -> str:
+    """Wrap text to at most 2 lines and elide overflow on the 2nd line with '...'."""
+    clean = " ".join(str(text or "").split())
+    if not clean:
+        return ""
+    fm = QFontMetrics(font)
+    if fm.horizontalAdvance(clean) <= max_width:
+        return clean
+
+    layout = QTextLayout(clean, font)
+    layout.beginLayout()
+    line1 = layout.createLine()
+    if not line1.isValid():
+        layout.endLayout()
+        return fm.elidedText(clean, Qt.ElideRight, max_width)
+    line1.setLineWidth(float(max_width))
+    first_len = line1.textLength()
+    layout.endLayout()
+
+    first_part = clean[:first_len].rstrip()
+    rest = clean[first_len:].lstrip()
+    if not rest:
+        return first_part
+    second_part = fm.elidedText(rest, Qt.ElideRight, max_width)
+    return f"{first_part}\n{second_part}"
 
 
 class MarqueeLabel(QWidget):
@@ -456,10 +483,16 @@ class VideoCard(_SelectableCardBase):
 
         title_row = QHBoxLayout()
         title_row.setSpacing(8)
-        title_lbl = QLabel(result.title)
+        title_lbl = QLabel()
         title_lbl.setObjectName("CardTitle")
-        title_lbl.setWordWrap(True)
-        title_lbl.setMaximumHeight(40)
+        title_font = QFont(title_lbl.font())
+        title_font.setPointSizeF(10.5)
+        title_font.setBold(True)
+        title_lbl.setFont(title_font)
+        title_lbl.setText(_elide_two_lines(title_font, result.title, 224))
+        title_lbl.setWordWrap(False)
+        title_lbl.setFixedHeight(42)
+        title_lbl.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         title_lbl.setToolTip(result.title)
         title_row.addWidget(title_lbl, 1)
 
