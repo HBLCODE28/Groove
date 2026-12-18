@@ -27,7 +27,7 @@ class SettingsService:
             return SettingsData(
                 download_folder=Path(payload.get("download_folder", DEFAULT_DOWNLOAD_DIR)),
                 mp3_quality=str(payload.get("mp3_quality", "192")),
-                theme=payload.get("theme", "dark"),
+                theme="dark",
                 media_format=payload.get("media_format", "mp3") if payload.get("media_format", "mp3") in {"mp3", "mp4"} else "mp3",
                 video_quality=str(payload.get("video_quality", "best")),
             )
@@ -41,7 +41,7 @@ class SettingsService:
         payload = {
             "download_folder": str(settings.download_folder),
             "mp3_quality": settings.mp3_quality,
-            "theme": settings.theme,
+            "theme": "dark",
             "media_format": settings.media_format,
             "video_quality": settings.video_quality,
         }

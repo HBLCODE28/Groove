@@ -257,7 +257,7 @@ class HomePage(QWidget):
         text_col.addWidget(t_lbl)
         text_col.addWidget(d_lbl)
 
-        open_btn = QPushButton("Open")
+        open_btn = QPushButton("Go →")
         open_btn.setCursor(Qt.PointingHandCursor)
         open_btn.clicked.connect(callback)
 

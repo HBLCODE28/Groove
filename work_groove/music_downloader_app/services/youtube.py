@@ -137,6 +137,9 @@ class YouTubeService:
         stable public "sort by views" switch through yt-dlp search, so this is a
         best-effort ranking over the returned search entries.
         """
+        raw_query = str(query or "").strip()
+        if self._looks_like_youtube_url(raw_query):
+            return self.search_videos(raw_query, mode="url", count=count)
         fetch_count = max(count * 2, count) if popular else count
         options = {
             "quiet": True,
@@ -173,6 +176,161 @@ class YouTubeService:
                 }
             )
         return items
+
+    @staticmethod
+    def _looks_like_youtube_url(text: str) -> bool:
+        value = str(text or "").strip().lower()
+        if not value or " " in value:
+            return False
+        return (
+            value.startswith(("http://", "https://", "www.", "youtu.be/", "youtube.com/", "m.youtube.com/", "music.youtube.com/"))
+            or "youtube.com/" in value
+            or "youtu.be/" in value
+        )
+
+    @staticmethod
+    def _extract_youtube_video_id(url: str) -> str | None:
+        patterns = (
+            r"(?:v=|/)([0-9A-Za-z_-]{11})(?:[?&/#]|$)",
+            r"youtu\.be/([0-9A-Za-z_-]{11})(?:[?&/#]|$)",
+            r"/shorts/([0-9A-Za-z_-]{11})(?:[?&/#]|$)",
+            r"/live/([0-9A-Za-z_-]{11})(?:[?&/#]|$)",
+        )
+        for pat in patterns:
+            m = re.search(pat, url)
+            if m:
+                return m.group(1)
+        return None
+
+    def _entry_to_video_item(self, entry: dict, *, fallback_url: str | None = None) -> dict:
+        video_id = entry.get("id")
+        thumbnails = entry.get("thumbnails") or []
+        thumb = entry.get("thumbnail")
+        if not thumb and thumbnails and isinstance(thumbnails[-1], dict):
+            thumb = thumbnails[-1].get("url")
+        if not thumb and video_id:
+            thumb = f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        resolved_url = (
+            entry.get("webpage_url")
+            or (f"https://www.youtube.com/watch?v={video_id}" if video_id else None)
+            or entry.get("url")
+            or fallback_url
+        )
+        return {
+            "id": video_id,
+            "title": entry.get("title") or "Unknown title",
+            "channel": entry.get("channel") or entry.get("uploader") or "Unknown channel",
+            "duration": seconds_to_time(entry.get("duration")),
+            "url": resolved_url,
+            "thumbnail_url": thumb,
+            "view_count": entry.get("view_count") or 0,
+        }
+
+    def search_videos(self, query: str, *, mode: str = "title", count: int = 12) -> list[dict]:
+        """Search YouTube videos by title, creator/channel, or direct link/URL."""
+        raw_query = str(query or "").strip()
+        if not raw_query:
+            return []
+
+        is_url = self._looks_like_youtube_url(raw_query)
+        effective_mode = "url" if (mode == "url" or is_url) else mode
+
+        if effective_mode == "url":
+            url = raw_query if re.match(r"^https?://", raw_query, flags=re.IGNORECASE) else f"https://{raw_query}"
+            is_explicit_playlist = "/playlist" in url.lower() or ("list=" in url.lower() and not self._extract_youtube_video_id(url))
+            options = {
+                "quiet": True,
+                "skip_download": True,
+                "noplaylist": not is_explicit_playlist,
+                "extract_flat": "in_playlist" if is_explicit_playlist else False,
+                "playlist_items": f"1:{count}",
+                "logger": CancelAwareLogger(),
+            }
+            info = None
+            try:
+                with self._hide_child_console_windows():
+                    with YoutubeDL(options) as ydl:
+                        info = ydl.extract_info(url, download=False)
+            except Exception as exc:
+                LOGGER.warning("Direct URL extract failed for %s: %s", url, exc)
+                vid = self._extract_youtube_video_id(url)
+                if vid:
+                    clean_url = f"https://www.youtube.com/watch?v={vid}"
+                    with self._hide_child_console_windows():
+                        with YoutubeDL({**options, "noplaylist": True, "extract_flat": False}) as ydl:
+                            info = ydl.extract_info(clean_url, download=False)
+                else:
+                    raise
+            if not info:
+                return []
+            if info.get("entries"):
+                entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+                return [self._entry_to_video_item(e) for e in entries[:count]]
+            return [self._entry_to_video_item(info, fallback_url=url)]
+
+        if effective_mode == "creator":
+            # Support direct @handle lookup cleanly
+            if raw_query.startswith("@") and " " not in raw_query:
+                channel_url = f"https://www.youtube.com/{raw_query}/videos"
+                options = {
+                    "quiet": True,
+                    "skip_download": True,
+                    "extract_flat": "in_playlist",
+                    "playlist_items": f"1:{count}",
+                    "logger": CancelAwareLogger(),
+                }
+                try:
+                    with self._hide_child_console_windows():
+                        with YoutubeDL(options) as ydl:
+                            info = ydl.extract_info(channel_url, download=False)
+                    entries = [e for e in ((info or {}).get("entries") or []) if isinstance(e, dict)]
+                    if entries:
+                        return [self._entry_to_video_item(e) for e in entries[:count]]
+                except Exception as exc:
+                    LOGGER.debug("Direct @handle lookup failed for %s: %s", raw_query, exc)
+
+            fetch_count = max(count * 2, 18)
+            options = {
+                "quiet": True,
+                "skip_download": True,
+                "extract_flat": "in_playlist",
+                "playlist_items": f"1:{fetch_count}",
+                "logger": CancelAwareLogger(),
+            }
+            with self._hide_child_console_windows():
+                with YoutubeDL(options) as ydl:
+                    info = ydl.extract_info(f"ytsearch{fetch_count}:{raw_query}", download=False)
+            entries = [e for e in ((info or {}).get("entries") or []) if isinstance(e, dict)]
+            creator_norm = re.sub(r"[^\w]+", "", raw_query.casefold())
+
+            def _creator_rank(entry: dict) -> tuple[int, int]:
+                ch = str(entry.get("channel") or entry.get("uploader") or "")
+                ch_norm = re.sub(r"[^\w]+", "", ch.casefold())
+                if creator_norm and ch_norm == creator_norm:
+                    score = 3
+                elif creator_norm and (creator_norm in ch_norm or ch_norm in creator_norm):
+                    score = 2
+                else:
+                    score = 0
+                return (score, int(entry.get("view_count") or 0))
+
+            entries.sort(key=_creator_rank, reverse=True)
+            return [self._entry_to_video_item(e) for e in entries[:count]]
+
+        # Default: search by video title
+        fetch_count = max(count, 12)
+        options = {
+            "quiet": True,
+            "skip_download": True,
+            "extract_flat": "in_playlist",
+            "playlist_items": f"1:{fetch_count}",
+            "logger": CancelAwareLogger(),
+        }
+        with self._hide_child_console_windows():
+            with YoutubeDL(options) as ydl:
+                info = ydl.extract_info(f"ytsearch{fetch_count}:{raw_query}", download=False)
+        entries = [e for e in ((info or {}).get("entries") or []) if isinstance(e, dict)]
+        return [self._entry_to_video_item(e) for e in entries[:count]]
 
     def search_trusted_artist_covers(self, artist_name: str, count: int = 6) -> list[dict]:
         """Return likely real covers performed by the requested artist.

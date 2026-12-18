@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from music_downloader_app.qt_ui.icons import get_icon, get_pixmap
 from music_downloader_app.qt_ui.theme import get_palette
 
 
 class TopHeader(QFrame):
-    """Persistent top search header with pill content filters and dynamic inputs."""
+    """Persistent top music search header with Artist, Album, and Song filters."""
 
-    mode_changed = Signal(str)  # "artist" | "album" | "song" | "video"
+    mode_changed = Signal(str)  # "artist" | "album" | "song"
     search_requested = Signal()
     settings_requested = Signal()
 
@@ -57,12 +57,6 @@ class TopHeader(QFrame):
         self.song_input.returnPressed.connect(self.search_requested.emit)
         self.song_input.textChanged.connect(self._update_clear_visibility)
 
-        self.video_input = QLineEdit()
-        self.video_input.setObjectName("HeaderInput")
-        self.video_input.setPlaceholderText("Search YouTube videos or paste a YouTube URL...")
-        self.video_input.returnPressed.connect(self.search_requested.emit)
-        self.video_input.textChanged.connect(self._update_clear_visibility)
-
         self.sep_1 = QLabel("|")
         self.sep_1.setObjectName("Muted")
         self.sep_2 = QLabel("|")
@@ -73,7 +67,6 @@ class TopHeader(QFrame):
         wrap_layout.addWidget(self.album_input, 2)
         wrap_layout.addWidget(self.sep_2)
         wrap_layout.addWidget(self.song_input, 2)
-        wrap_layout.addWidget(self.video_input, 4)
 
         self.clear_btn = QPushButton()
         self.clear_btn.setObjectName("GhostButton")
@@ -101,14 +94,13 @@ class TopHeader(QFrame):
 
         outer.addLayout(top_row)
 
-        # Row 2: Pill-shaped content type filters + context hint
+        # Row 2: Pill-shaped music content type filters + context hint
         pill_row = QHBoxLayout()
         pill_row.setSpacing(8)
         for mode_key, label_text in (
             ("artist", "Artists"),
             ("album", "Albums"),
             ("song", "Songs"),
-            ("video", "Videos"),
         ):
             pill = QPushButton(label_text)
             pill.setObjectName("FilterPill")
@@ -124,15 +116,6 @@ class TopHeader(QFrame):
 
         outer.addLayout(pill_row)
 
-        # Sleek global loading progress bar (visible whenever any background load is active)
-        self.loading_bar = QProgressBar()
-        self.loading_bar.setObjectName("LoadingProgressBar")
-        self.loading_bar.setRange(0, 0)
-        self.loading_bar.setTextVisible(False)
-        self.loading_bar.setFixedHeight(4)
-        self.loading_bar.setVisible(False)
-        outer.addWidget(self.loading_bar)
-
         self.apply_theme(theme_name)
         self.set_mode("artist", emit_signal=False)
 
@@ -141,7 +124,7 @@ class TopHeader(QFrame):
         return self._mode
 
     def set_mode(self, mode: str, *, emit_signal: bool = True) -> None:
-        if mode not in {"artist", "album", "song", "video"}:
+        if mode not in {"artist", "album", "song"}:
             return
         self._mode = mode
         for key, pill in self._pills.items():
@@ -149,9 +132,7 @@ class TopHeader(QFrame):
             pill.style().unpolish(pill)
             pill.style().polish(pill)
 
-        is_video = mode == "video"
-        self.video_input.setVisible(is_video)
-        self.artist_input.setVisible(not is_video)
+        self.artist_input.setVisible(True)
         self.album_input.setVisible(mode in {"album", "song"})
         self.song_input.setVisible(mode == "song")
         self.sep_1.setVisible(mode in {"album", "song"})
@@ -164,48 +145,33 @@ class TopHeader(QFrame):
             self.artist_input.setPlaceholderText("Artist name")
             self.album_input.setPlaceholderText("Album title")
             self.context_hint.setText("Enter artist and album — MP3 downloads")
-        elif mode == "song":
+        else:
             self.artist_input.setPlaceholderText("Artist name")
             self.album_input.setPlaceholderText("Album (optional)")
             self.song_input.setPlaceholderText("Song title")
             self.context_hint.setText("Enter artist and song — MP3 downloads")
-        else:
-            self.context_hint.setText("Search YouTube videos or paste a URL — MP4 downloads")
 
         self._update_clear_visibility()
         if emit_signal:
             self.mode_changed.emit(mode)
 
     def focus_primary_input(self) -> None:
-        if self._mode == "video":
-            self.video_input.setFocus()
-        else:
-            self.artist_input.setFocus()
+        self.artist_input.setFocus()
 
     def set_searching(self, busy: bool) -> None:
         self.search_btn.setEnabled(not busy)
         self.search_btn.setText("Searching..." if busy else "Search")
-        self.loading_bar.setVisible(busy)
-
-    def set_loading(self, active: bool) -> None:
-        """Show or hide the header indeterminate progress bar for any loading activity."""
-        self.loading_bar.setVisible(active)
 
     def clear_active_inputs(self) -> None:
-        if self._mode == "video":
-            self.video_input.clear()
-        else:
-            self.artist_input.clear()
-            if self._mode in {"album", "song"}:
-                self.album_input.clear()
-            if self._mode == "song":
-                self.song_input.clear()
+        self.artist_input.clear()
+        if self._mode in {"album", "song"}:
+            self.album_input.clear()
+        if self._mode == "song":
+            self.song_input.clear()
         self._update_clear_visibility()
 
     def _update_clear_visibility(self) -> None:
-        if self._mode == "video":
-            has_text = bool(self.video_input.text().strip())
-        elif self._mode == "artist":
+        if self._mode == "artist":
             has_text = bool(self.artist_input.text().strip())
         elif self._mode == "album":
             has_text = bool(self.artist_input.text().strip() or self.album_input.text().strip())

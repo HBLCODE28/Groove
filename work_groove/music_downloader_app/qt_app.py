@@ -258,6 +258,7 @@ class MusicDownloaderQtApp(QMainWindow):
         self.music_page.review_downloads.connect(self.add_selected_results_to_queue)
         self.music_page.retry_requested.connect(self.start_search)
 
+        self.videos_page.search_requested.connect(self.start_video_search)
         self.videos_page.result_toggled.connect(self.toggle_video_result)
         self.videos_page.clear_selection.connect(self.clear_video_selection)
         self.videos_page.review_downloads.connect(self.add_selected_video_results_to_queue)
@@ -313,40 +314,34 @@ class MusicDownloaderQtApp(QMainWindow):
         self.stack.setCurrentIndex(index_by_name[name])
         self.sidebar.set_active(name)
         self.home_page.set_visible_active(name == "home")
+        self.header.setVisible(name != "videos")
 
-        if name == "videos" and self.header.mode != "video":
-            self.header.set_mode("video", emit_signal=False)
-        elif name == "music" and self.header.mode == "video":
+        if name == "music":
             self.header.set_mode(self.last_music_mode, emit_signal=False)
 
     def _open_search_page(self, mode: str) -> None:
-        self.header.set_mode(mode, emit_signal=False)
         if mode == "video":
             self.show_screen("videos")
+            self.videos_page.focus_search_input()
         else:
+            self.header.set_mode(mode, emit_signal=False)
             self.last_music_mode = mode
             self.show_screen("music")
-        self.header.focus_primary_input()
+            self.header.focus_primary_input()
 
     def _on_header_mode_changed(self, mode: str) -> None:
-        if mode == "video":
-            self.show_screen("videos")
-        else:
-            self.last_music_mode = mode
-            self.show_screen("music")
+        self.last_music_mode = mode
+        self.show_screen("music")
         self.header.focus_primary_input()
 
     def _on_header_search(self) -> None:
-        if self.header.mode == "video":
-            self.start_video_search()
-        else:
-            self.start_search()
+        self.start_search()
 
     def _on_home_quick_search(self, mode: str, text: str) -> None:
         if mode == "video":
-            self.header.set_mode("video", emit_signal=False)
-            self.header.video_input.setText(text)
-            self.start_video_search()
+            self.show_screen("videos")
+            self.videos_page.set_query(text)
+            self.start_video_search(self.videos_page.search_mode, text)
         else:
             self.header.set_mode("artist", emit_signal=False)
             self.header.artist_input.setText(text)
@@ -354,9 +349,9 @@ class MusicDownloaderQtApp(QMainWindow):
 
     def _on_replay_search(self, recent: RecentSearch) -> None:
         if recent.mode == "video":
-            self.header.set_mode("video", emit_signal=False)
-            self.header.video_input.setText(recent.query)
-            self.start_video_search()
+            self.show_screen("videos")
+            self.videos_page.set_query(recent.query)
+            self.start_video_search(self.videos_page.search_mode, recent.query)
         else:
             self.header.set_mode(recent.mode, emit_signal=False)
             self.header.artist_input.setText(recent.artist)
@@ -366,12 +361,9 @@ class MusicDownloaderQtApp(QMainWindow):
 
     def _begin_loading(self) -> None:
         self._active_loading_ops += 1
-        self.header.set_loading(True)
 
     def _end_loading(self) -> None:
         self._active_loading_ops = max(0, self._active_loading_ops - 1)
-        if self._active_loading_ops == 0:
-            self.header.set_loading(False)
 
     # ── Music Search ────────────────────────────────────────────────────
 
@@ -456,27 +448,32 @@ class MusicDownloaderQtApp(QMainWindow):
 
     # ── Video Search ────────────────────────────────────────────────────
 
-    def start_video_search(self) -> None:
-        query = self.header.video_input.text().strip()
-        if not query:
-            self.toast.show_message("Enter a video search query or YouTube URL.", kind="warning")
-            self.header.video_input.setFocus()
+    def start_video_search(self, mode: str | None = None, query: str | None = None) -> None:
+        effective_mode = mode if mode in {"title", "creator", "url"} else self.videos_page.search_mode
+        effective_query = (query if query is not None else self.videos_page.video_input.text()).strip()
+        if not effective_query:
+            self.toast.show_message("Enter a video title, creator name, or YouTube link.", kind="warning")
+            self.videos_page.focus_search_input()
             return
 
         self.show_screen("videos")
-        self.header.set_searching(True)
+        self.videos_page.set_searching(True)
         self._begin_loading()
         self.selected_video_ids.clear()
         self.videos_page.selection_bar.update_count(0)
         self.videos_page.show_loading()
 
-        recent = self.history_service.record_search(mode="video", query=query)
+        recent = self.history_service.record_search(mode="video", query=effective_query)
         self.home_page.update_recent_searches(recent)
-        threading.Thread(target=self._run_video_search, args=(query,), daemon=True).start()
+        threading.Thread(
+            target=self._run_video_search,
+            args=(effective_query, effective_mode),
+            daemon=True,
+        ).start()
 
-    def _run_video_search(self, query: str) -> None:
+    def _run_video_search(self, query: str, mode: str = "title") -> None:
         try:
-            videos = self.youtube_service.search(query, 12, popular=True)
+            videos = self.youtube_service.search_videos(query, mode=mode, count=12)
             results = [self._build_video_result(item) for item in videos]
             self.event_queue.put(("video_results", results))
         except Exception as exc:
@@ -883,10 +880,10 @@ class MusicDownloaderQtApp(QMainWindow):
 
     def _load_album_tracks_worker(self, album: SearchResult) -> None:
         try:
-            raw_tracks = (
-                self.metadata_service.get_tracks_from_release_group(album.musicbrainz_id)
-                if album.musicbrainz_id
-                else []
+            raw_tracks = self.metadata_service.get_tracks_for_album(
+                album.musicbrainz_id,
+                album_title=album.title,
+                artist_name=album.artist_name or "",
             )
             artist_name = album.artist_name or "Unknown Artist"
             release_date = str(album.raw_data.get("first-release-date") or "")
@@ -1401,13 +1398,13 @@ class MusicDownloaderQtApp(QMainWindow):
                 self.music_page.show_empty("Search failed", str(payload), show_retry=True)
                 self.toast.show_message("Music search failed.", kind="error")
             elif event_type == "video_results":
-                self.header.set_searching(False)
+                self.videos_page.set_searching(False)
                 self._end_loading()
                 self.video_results = payload if isinstance(payload, list) else []
                 self.selected_video_ids.clear()
                 self.videos_page.set_results(self.video_results, self.selected_video_ids)
             elif event_type == "video_error":
-                self.header.set_searching(False)
+                self.videos_page.set_searching(False)
                 self._end_loading()
                 self.videos_page.show_empty("Video search failed", str(payload), show_retry=True)
                 self.toast.show_message("Video search failed.", kind="error")
@@ -1427,11 +1424,7 @@ class MusicDownloaderQtApp(QMainWindow):
                         self.artist_detail_singles = list(singles)
                         self.artist_detail_results = list(albums) + list(singles)
                     elif had_cache and new_albums == 0 and new_singles == 0:
-                        self.music_page.set_loading(
-                            False,
-                            f"{artist.title} — {len(self.artist_detail_albums)} album(s), "
-                            f"{len(self.artist_detail_singles)} single(s) (up to date)",
-                        )
+                        self.music_page.set_loading(False, "")
                     else:
                         self.artist_detail_albums = list(albums)
                         self.artist_detail_singles = list(singles)
@@ -1454,11 +1447,7 @@ class MusicDownloaderQtApp(QMainWindow):
                 artist, had_cache, err_msg = payload  # type: ignore[misc]
                 if self.artist_detail_artist and self.artist_detail_artist.id == artist.id:
                     if had_cache:
-                        self.music_page.set_loading(
-                            False,
-                            f"{artist.title} — {len(self.artist_detail_albums)} album(s), "
-                            f"{len(self.artist_detail_singles)} single(s) (cached)",
-                        )
+                        self.music_page.set_loading(False, "")
                     else:
                         self.toast.show_message(f"Could not load catalog for {artist.title}.", kind="error")
                         self.music_page.show_artist_detail(artist, [], [], self.selected_ids)

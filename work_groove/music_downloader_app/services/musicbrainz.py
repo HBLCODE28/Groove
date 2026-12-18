@@ -4,6 +4,7 @@ import html
 import logging
 import re
 import threading
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, urlparse
@@ -24,6 +25,8 @@ class MusicMetadataService:
         self.session.headers.update({"User-Agent": USER_AGENT})
         self._thread_local = threading.local()
         self._cache_lock = threading.Lock()
+        self._mb_lock = threading.Lock()
+        self._mb_last_call = 0.0
         self.wiki = wikipediaapi.Wikipedia(language="en", user_agent=USER_AGENT)
         self._artist_search_cache: dict[tuple[str, int], list[dict]] = {}
         self._deezer_artist_albums_cache: dict[str, list[dict]] = {}
@@ -91,13 +94,33 @@ class MusicMetadataService:
     def _mb_get(self, endpoint: str, params: dict | None = None, *, timeout: int = 12) -> dict:
         params = dict(params or {})
         params["fmt"] = "json"
-        response = self._get_session().get(
-            f"{MUSICBRAINZ_BASE}/{endpoint}",
-            params=params,
-            timeout=timeout,
-        )
-        response.raise_for_status()
-        return response.json()
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            with self._mb_lock:
+                elapsed = time.monotonic() - self._mb_last_call
+                if elapsed < 0.35:
+                    time.sleep(0.35 - elapsed)
+                self._mb_last_call = time.monotonic()
+            try:
+                response = self._get_session().get(
+                    f"{MUSICBRAINZ_BASE}/{endpoint}",
+                    params=params,
+                    timeout=timeout,
+                )
+                if response.status_code in {429, 503} and attempt < 2:
+                    time.sleep(1.0 + attempt * 0.6)
+                    continue
+                response.raise_for_status()
+                return response.json()
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.8 + attempt * 0.5)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return {}
 
     def _search_musicbrainz_artists(self, name: str, limit: int) -> list[dict]:
         escaped = self._escape_lucene(name)
@@ -805,9 +828,9 @@ class MusicMetadataService:
 
     def _get_deezer_album_tracks(self, deezer_album_id: str) -> list[dict]:
         try:
-            response = self.session.get(
+            response = self._get_session().get(
                 f"https://api.deezer.com/album/{deezer_album_id}",
-                timeout=15,
+                timeout=12,
             )
             response.raise_for_status()
             album_data = response.json()
@@ -872,10 +895,10 @@ class MusicMetadataService:
 
     def _get_itunes_album_tracks(self, itunes_collection_id: str) -> list[dict]:
         try:
-            response = self.session.get(
+            response = self._get_session().get(
                 "https://itunes.apple.com/lookup",
                 params={"id": itunes_collection_id, "entity": "song", "limit": 200},
-                timeout=15,
+                timeout=12,
             )
             response.raise_for_status()
             payload = response.json()
@@ -963,18 +986,29 @@ class MusicMetadataService:
             {
                 "release-group": release_group_id,
                 "inc": "media+recordings+labels+artist-credits+release-groups+isrcs",
-                "limit": 1,
+                "limit": 5,
             },
         )
-        releases = releases_data.get("releases", [])
+        releases = releases_data.get("releases", []) or []
         if not releases:
             return []
 
-        release_id = releases[0]["id"]
-        release_data = self._mb_get(
-            f"release/{release_id}",
-            {"inc": "media+recordings+labels+artist-credits+release-groups+isrcs"},
-        )
+        # Prefer a release that already includes media tracks inline (avoids a second MB request)
+        release_data = None
+        for candidate in releases:
+            cand_media = candidate.get("media", []) or []
+            if any(m.get("tracks") for m in cand_media):
+                release_data = candidate
+                break
+
+        if release_data is None:
+            release_id = releases[0]["id"]
+            release_data = self._mb_get(
+                f"release/{release_id}",
+                {"inc": "media+recordings+labels+artist-credits+release-groups+isrcs"},
+            )
+        else:
+            release_id = release_data.get("id") or releases[0]["id"]
 
         label_names: list[str] = []
         catalog_numbers: list[str] = []
@@ -1073,6 +1107,53 @@ class MusicMetadataService:
                     }
                 )
         return tracks
+
+    def get_tracks_for_album(
+        self,
+        release_group_id: str | None,
+        *,
+        album_title: str = "",
+        artist_name: str = "",
+    ) -> list[dict]:
+        """Load tracks for an album with automatic Deezer and iTunes fallbacks."""
+        tracks: list[dict] = []
+        if release_group_id:
+            try:
+                tracks = self.get_tracks_from_release_group(release_group_id)
+            except Exception as exc:
+                LOGGER.warning("Primary album track lookup failed for %s: %s", release_group_id, exc)
+                tracks = []
+        if tracks:
+            return tracks
+
+        title_q = str(album_title or "").strip()
+        artist_q = str(artist_name or "").strip()
+        if not title_q:
+            return []
+
+        # Fallback 1: Deezer album search -> tracks
+        try:
+            for item in self._search_deezer_albums(title_q, artist_q, limit=5):
+                dz_id = str(item.get("id") or "")
+                if dz_id.startswith("deezer:"):
+                    tracks = self._get_deezer_album_tracks(dz_id.split(":", 1)[1])
+                    if tracks:
+                        return tracks
+        except Exception as exc:
+            LOGGER.debug("Deezer album fallback failed for %s - %s: %s", artist_q, title_q, exc)
+
+        # Fallback 2: iTunes album search -> tracks
+        try:
+            for item in self._search_itunes_albums(title_q, artist_q, limit=5):
+                it_id = str(item.get("id") or "")
+                if it_id.startswith("itunes:"):
+                    tracks = self._get_itunes_album_tracks(it_id.split(":", 1)[1])
+                    if tracks:
+                        return tracks
+        except Exception as exc:
+            LOGGER.debug("iTunes album fallback failed for %s - %s: %s", artist_q, title_q, exc)
+
+        return []
 
     def get_cover_url(self, release_group_id: str) -> str | None:
         """Return a front-cover image URL for a release group.

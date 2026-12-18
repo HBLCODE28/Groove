@@ -86,8 +86,8 @@ LIGHT_PALETTE = ThemePalette(
 )
 
 
-def get_palette(theme_name: str) -> ThemePalette:
-    return LIGHT_PALETTE if str(theme_name or "").lower() == "light" else DARK_PALETTE
+def get_palette(theme_name: str = "dark") -> ThemePalette:
+    return DARK_PALETTE
 
 
 def build_stylesheet(theme_name: str) -> str:

@@ -289,12 +289,7 @@ class MusicPage(QWidget):
         self._album_select_all_btn = None
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(checking_updates)
-        if checking_updates:
-            self.status_label.setText(
-                f"{artist.title} — {len(albums)} album(s), {len(singles)} single(s) (checking for new releases...)"
-            )
-        else:
-            self.status_label.setText(f"{artist.title} — {len(albums)} album(s), {len(singles)} single(s)")
+        self.status_label.setText("Checking for new releases..." if checking_updates else "")
         self._add_artist_header(artist, allow_download_all=True)
 
         if albums:
@@ -410,7 +405,7 @@ class MusicPage(QWidget):
         self._album_track_count = len(tracks)
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(False)
-        self.status_label.setText(f"{album.title} — {len(tracks)} track{'s' if len(tracks) != 1 else ''}")
+        self.status_label.setText("")
         self._add_album_header(
             album,
             track_count=len(tracks),
