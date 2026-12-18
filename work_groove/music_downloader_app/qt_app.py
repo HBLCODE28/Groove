@@ -43,7 +43,7 @@ from music_downloader_app.qt_ui.pages.music import MusicPage
 from music_downloader_app.qt_ui.pages.settings import SettingsPage
 from music_downloader_app.qt_ui.pages.videos import VideosPage
 from music_downloader_app.qt_ui.theme import build_stylesheet
-from music_downloader_app.services.artist_cache import ArtistCacheService
+from music_downloader_app.services.artist_cache import ArtistCacheService, DailySearchCache
 from music_downloader_app.services.downloads import DownloadService
 from music_downloader_app.services.history import HistoryService
 from music_downloader_app.services.musicbrainz import MusicMetadataService
@@ -115,13 +115,14 @@ class MusicDownloaderQtApp(QMainWindow):
         self.setWindowTitle(APP_NAME)
         if APP_ICON_PATH.exists():
             self.setWindowIcon(QIcon(str(APP_ICON_PATH)))
-        self.resize(1320, 860)
-        self.setMinimumSize(1020, 700)
+        self.resize(1280, 820)
+        self.setMinimumSize(820, 620)
 
         self.settings_service = SettingsService()
         self.settings = self.settings_service.load()
         self.history_service = HistoryService()
         self.artist_cache = ArtistCacheService()
+        self.daily_cache = DailySearchCache()
         self.metadata_service = MusicMetadataService()
         self.youtube_service = YouTubeService()
         self.event_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -409,6 +410,16 @@ class MusicDownloaderQtApp(QMainWindow):
             song=filters.song,
         )
         self.home_page.update_recent_searches(recent)
+
+        cached = self.daily_cache.get("music", filters.mode, filters.artist, filters.album, filters.song)
+        if cached is not None:
+            self.header.set_searching(False)
+            self._end_loading()
+            self.search_results = list(cached)
+            self.selected_ids.clear()
+            self.music_page.set_results(self.search_results, self.selected_ids, filters.mode)
+            return
+
         threading.Thread(target=self._run_search, args=(filters,), daemon=True).start()
 
     def _run_search(self, filters: SearchFilters) -> None:
@@ -441,6 +452,8 @@ class MusicDownloaderQtApp(QMainWindow):
                 if not results:
                     yt_songs = self.youtube_service.search(f"{filters.artist} {filters.song}", 5)
                     results = [self._build_youtube_song_result(item, filters.artist) for item in yt_songs]
+            if results:
+                self.daily_cache.put("music", results, filters.mode, filters.artist, filters.album, filters.song)
             self.event_queue.put(("search_results", (filters.mode, results)))
         except Exception as exc:
             self.logger.exception("Search failed: %s", exc)
@@ -465,6 +478,17 @@ class MusicDownloaderQtApp(QMainWindow):
 
         recent = self.history_service.record_search(mode="video", query=effective_query)
         self.home_page.update_recent_searches(recent)
+
+        cache_ns = "video_url" if effective_mode == "url" else "video"
+        cached = self.daily_cache.get(cache_ns, effective_mode, effective_query)
+        if cached is not None:
+            self.videos_page.set_searching(False)
+            self._end_loading()
+            self.video_results = list(cached)
+            self.selected_video_ids.clear()
+            self.videos_page.set_results(self.video_results, self.selected_video_ids)
+            return
+
         threading.Thread(
             target=self._run_video_search,
             args=(effective_query, effective_mode),
@@ -475,6 +499,9 @@ class MusicDownloaderQtApp(QMainWindow):
         try:
             videos = self.youtube_service.search_videos(query, mode=mode, count=12)
             results = [self._build_video_result(item) for item in videos]
+            if results:
+                cache_ns = "video_url" if mode == "url" else "video"
+                self.daily_cache.put(cache_ns, results, mode, query)
             self.event_queue.put(("video_results", results))
         except Exception as exc:
             self.logger.exception("Video search failed: %s", exc)

@@ -9,11 +9,12 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from music_downloader_app.config import APP_DATA_DIR, ARTIST_CACHE_FILE
+from music_downloader_app.config import APP_DATA_DIR, ARTIST_CACHE_FILE, DAILY_SEARCH_CACHE_FILE
 from music_downloader_app.models import SearchResult
 
 LOGGER = logging.getLogger(__name__)
 MAX_CACHED_ARTISTS = 80
+MAX_DAILY_SEARCHES = 60
 
 
 def _norm_key(value: str) -> str:
@@ -269,4 +270,77 @@ class ArtistCacheService:
             tracks_map[album_id] = [_serialize_result(t) for t in tracks]
             entry["album_tracks"] = tracks_map
             self._data[key] = entry
+            self._save_unlocked()
+
+
+class DailySearchCache:
+    """Persist music and video search results for the current day only.
+
+    Repeating a search on the same day returns instantly from disk/memory cache.
+    Entries from previous days are automatically discarded.
+    """
+
+    def __init__(self, cache_file: Path = DAILY_SEARCH_CACHE_FILE) -> None:
+        self.cache_file = cache_file
+        self._lock = threading.Lock()
+        self._date = self._today()
+        self._entries: dict[str, list[dict]] = {}
+        self._load()
+
+    @staticmethod
+    def _today() -> str:
+        return datetime.now().strftime("%Y-%m-%d")
+
+    def _ensure_today_unlocked(self) -> None:
+        today = self._today()
+        if self._date != today:
+            self._date = today
+            self._entries = {}
+
+    def _load(self) -> None:
+        if not self.cache_file.exists():
+            return
+        try:
+            raw = json.loads(self.cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("date") == self._today():
+                entries = raw.get("entries")
+                if isinstance(entries, dict):
+                    self._entries = {str(k): list(v) for k, v in entries.items() if isinstance(v, list)}
+        except Exception as exc:
+            LOGGER.warning("Failed to load daily search cache: %s", exc)
+
+    def _save_unlocked(self) -> None:
+        try:
+            APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+            if len(self._entries) > MAX_DAILY_SEARCHES:
+                keys = list(self._entries.keys())[-MAX_DAILY_SEARCHES:]
+                self._entries = {k: self._entries[k] for k in keys}
+            payload = {"date": self._date, "entries": self._entries}
+            self.cache_file.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            LOGGER.warning("Failed to save daily search cache: %s", exc)
+
+    @staticmethod
+    def _make_key(namespace: str, *parts: str) -> str:
+        norm_parts = [_norm_key(p) if namespace != "video_url" else str(p or "").strip().lower() for p in parts]
+        return f"{namespace}|" + "|".join(norm_parts)
+
+    def get(self, namespace: str, *parts: str) -> list[SearchResult] | None:
+        key = self._make_key(namespace, *parts)
+        with self._lock:
+            self._ensure_today_unlocked()
+            raw_list = self._entries.get(key)
+            if not raw_list:
+                return None
+            results = [r for r in (_deserialize_result(item) for item in raw_list) if r is not None]
+            return results or None
+
+    def put(self, namespace: str, results: list[SearchResult], *parts: str) -> None:
+        if not results:
+            return
+        key = self._make_key(namespace, *parts)
+        with self._lock:
+            self._ensure_today_unlocked()
+            self._entries[key] = [_serialize_result(r) for r in results]
             self._save_unlocked()

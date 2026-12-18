@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtWidgets import QGridLayout, QSizePolicy, QWidget
 
 
@@ -16,7 +16,7 @@ class ResponsiveGrid(QWidget):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("TransparentWidget")
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._min_card_width = max(120, min_card_width)
         self._spacing = spacing
         self._cards: list[QWidget] = []
@@ -48,6 +48,10 @@ class ResponsiveGrid(QWidget):
                 widget.deleteLater()
         self._cards.clear()
         self._current_columns = 0
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -23,6 +25,35 @@ from music_downloader_app.qt_ui.components.spinning_record import SpinningRecord
 from music_downloader_app.qt_ui.icons import get_icon
 from music_downloader_app.qt_ui.theme import get_palette
 from music_downloader_app.qt_ui.thumbnails import ArtworkView
+
+
+class _ElidedLabel(QLabel):
+    """Single-line label that elides overflowing text with '...' without widening its parent."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+
+    def setText(self, text: str) -> None:  # type: ignore[override]
+        self._full_text = str(text or "")
+        self.setToolTip(self._full_text)
+        super().setText(self._full_text)
+        self.update()
+
+    def minimumSizeHint(self) -> QSize:
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setFont(self.font())
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        fm = QFontMetrics(self.font())
+        elided = fm.elidedText(self._full_text, Qt.ElideRight, max(0, self.width()))
+        painter.drawText(self.rect(), self.alignment() | Qt.AlignVCenter, elided)
+        painter.end()
 
 
 def _clear_layout(layout) -> None:
@@ -58,6 +89,7 @@ class HomePage(QWidget):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.viewport().setAutoFillBackground(False)
 
@@ -182,9 +214,9 @@ class HomePage(QWidget):
         rs_title = QLabel("Recent searches")
         rs_title.setObjectName("SectionTitle")
         rs_layout.addWidget(rs_title)
-        self.recent_searches_row = QHBoxLayout()
-        self.recent_searches_row.setSpacing(8)
-        rs_layout.addLayout(self.recent_searches_row)
+        self.recent_searches_grid_wrap = QVBoxLayout()
+        self.recent_searches_grid_wrap.setContentsMargins(0, 0, 0, 0)
+        rs_layout.addLayout(self.recent_searches_grid_wrap)
         self.recent_searches_section.setVisible(False)
         self.body.addWidget(self.recent_searches_section)
 
@@ -299,23 +331,31 @@ class HomePage(QWidget):
         self._update_empty_visibility()
 
     def update_recent_searches(self, searches: list[RecentSearch]) -> None:
-        _clear_layout(self.recent_searches_row)
+        _clear_layout(self.recent_searches_grid_wrap)
         visible = bool(searches)
         self.recent_searches_section.setVisible(visible)
-        for item in searches[:6]:
-            pill = QPushButton(f"{item.label}  ({item.mode.title()})")
-            pill.setObjectName("FilterPill")
-            pill.setCursor(Qt.PointingHandCursor)
-            pill.clicked.connect(lambda checked=False, s=item: self.replay_search.emit(s))
-            self.recent_searches_row.addWidget(pill)
-        self.recent_searches_row.addStretch(1)
+        if searches:
+            grid = ResponsiveGrid(min_card_width=190, spacing=8)
+            pills: list[QWidget] = []
+            for item in searches[:6]:
+                label = item.label
+                if len(label) > 26:
+                    label = label[:23].rstrip() + "..."
+                pill = QPushButton(f"{label} ({item.mode.title()})")
+                pill.setObjectName("FilterPill")
+                pill.setToolTip(f"{item.label} ({item.mode.title()})")
+                pill.setCursor(Qt.PointingHandCursor)
+                pill.clicked.connect(lambda checked=False, s=item: self.replay_search.emit(s))
+                pills.append(pill)
+            grid.set_cards(pills)
+            self.recent_searches_grid_wrap.addWidget(grid)
         self._update_empty_visibility()
 
     def update_recent_downloads(self, entries: list[HistoryEntry]) -> None:
         _clear_layout(self.recent_downloads_list)
         visible = bool(entries)
         self.recent_downloads_section.setVisible(visible)
-        for entry in entries[:5]:
+        for entry in entries[:3]:
             row_card = QFrame()
             row_card.setObjectName("HistoryRow")
             r = QHBoxLayout(row_card)
@@ -333,9 +373,9 @@ class HomePage(QWidget):
 
             col = QVBoxLayout()
             col.setSpacing(2)
-            t = QLabel(entry.title)
+            t = _ElidedLabel(entry.title)
             t.setObjectName("CardTitle")
-            sub = QLabel(f"{entry.artist_or_channel} • {entry.completed_at}".strip(" •"))
+            sub = _ElidedLabel(f"{entry.artist_or_channel} • {entry.completed_at}".strip(" •"))
             sub.setObjectName("SmallMuted")
             col.addWidget(t)
             col.addWidget(sub)
