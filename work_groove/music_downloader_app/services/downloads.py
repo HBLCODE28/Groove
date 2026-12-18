@@ -504,6 +504,7 @@ class DownloadService:
         **kwargs,
     ) -> Path | None:
         """Download a track and offer interactive Retry / Skip when no verified match is found."""
+        synced_lrc: str | None = None
         if (
             getattr(self.settings, "embed_lyrics", True)
             and kwargs.get("media_format") == "mp3"
@@ -512,14 +513,14 @@ class DownloadService:
         ):
             try:
                 meta = dict(kwargs["metadata"])
-                lyrics = self.lyrics_service.fetch_lyrics(
+                plain_lyrics, synced_lrc = self.lyrics_service.fetch_lyrics_bundle(
                     artist_name=artist_name,
                     track_title=track_title,
                     album_title=meta.get("album"),
                     duration_seconds=kwargs.get("expected_duration_seconds"),
                 )
-                if lyrics:
-                    meta["lyrics"] = lyrics
+                if plain_lyrics:
+                    meta["lyrics"] = plain_lyrics
                     kwargs["metadata"] = meta
             except Exception:
                 pass
@@ -529,12 +530,15 @@ class DownloadService:
         while True:
             self._check_canceled(item)
             try:
-                return self.youtube_service.download_media(
+                output_path = self.youtube_service.download_media(
                     query=current_query,
                     relaxed=relaxed,
                     cancel_event=cancel_event,
                     **kwargs,
                 )
+                if output_path is not None and synced_lrc and kwargs.get("media_format") == "mp3":
+                    self.lyrics_service.save_lrc_for_mp3(output_path, synced_lrc, subfolder="Subtitles")
+                return output_path
             except NoVerifiedMatchError:
                 self._check_canceled(item)
                 if not self.track_not_found_handler:
