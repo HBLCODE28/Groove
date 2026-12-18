@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QFontMetrics
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from music_downloader_app.models import SearchResult
 from music_downloader_app.qt_ui.icons import get_icon
 from music_downloader_app.qt_ui.theme import get_palette
-from music_downloader_app.qt_ui.thumbnails import ArtworkView
+from music_downloader_app.qt_ui.thumbnails import ArtworkView, get_shimmer_clock, paint_shimmer_rect
 
 
 def _repolish(widget: QWidget) -> None:
@@ -34,6 +34,119 @@ def _format_views(view_count: object) -> str:
 def _elide(label: QLabel, text: str, max_width: int) -> str:
     fm = QFontMetrics(label.font())
     return fm.elidedText(text, Qt.ElideRight, max_width)
+
+
+class MarqueeLabel(QWidget):
+    """Smooth ping-pong horizontal marquee label for long album titles.
+
+    If text fits within the widget width, it renders statically.
+    If text overflows, it scrolls smoothly to the end, pauses briefly,
+    and smoothly returns to the start at a comfortable reading pace.
+    """
+
+    def __init__(
+        self,
+        text: str = "",
+        *,
+        theme_name: str = "dark",
+        point_size: float = 10.5,
+        bold: bool = True,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._text = str(text or "")
+        self._theme_name = theme_name
+        self._offset = 0.0
+        self._direction = 1  # 1 = scrolling toward end, -1 = returning to start
+        self._pause_ticks = 40  # ~1.0s initial pause at start (40 * 25ms)
+        self._speed_px_per_tick = 0.72  # ~29 px/sec at 40fps: smooth, not too slow, not too fast
+        self._overflow = 0
+
+        font = QFont(self.font())
+        font.setPointSizeF(point_size)
+        font.setBold(bold)
+        self.setFont(font)
+
+        fm = QFontMetrics(font)
+        self.setFixedHeight(fm.height() + 4)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.setToolTip(self._text)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(25)
+        self._timer.timeout.connect(self._tick)
+
+    def set_text(self, text: str) -> None:
+        self._text = str(text or "")
+        self._offset = 0.0
+        self._direction = 1
+        self._pause_ticks = 40
+        self.setToolTip(self._text)
+        self._recalculate_overflow()
+        self.update()
+
+    def apply_theme(self, theme_name: str) -> None:
+        self._theme_name = theme_name
+        self.update()
+
+    def _recalculate_overflow(self) -> None:
+        fm = QFontMetrics(self.font())
+        text_width = fm.horizontalAdvance(self._text)
+        avail = max(0, self.width() - 2)
+        self._overflow = max(0, text_width - avail + 6) if text_width > avail else 0
+        if self._overflow <= 0:
+            self._offset = 0.0
+            self._direction = 1
+            if self._timer.isActive():
+                self._timer.stop()
+        elif self.isVisible() and not self._timer.isActive():
+            self._pause_ticks = 40
+            self._timer.start()
+
+    def _tick(self) -> None:
+        if self._overflow <= 0:
+            self._timer.stop()
+            return
+        if self._pause_ticks > 0:
+            self._pause_ticks -= 1
+            return
+
+        self._offset += self._direction * self._speed_px_per_tick
+        if self._offset >= self._overflow:
+            self._offset = float(self._overflow)
+            self._direction = -1
+            self._pause_ticks = 44  # ~1.1s pause at end
+        elif self._offset <= 0.0:
+            self._offset = 0.0
+            self._direction = 1
+            self._pause_ticks = 44  # ~1.1s pause at start
+        self.update()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._recalculate_overflow()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._recalculate_overflow()
+
+    def hideEvent(self, event) -> None:
+        if self._timer.isActive():
+            self._timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.TextAntialiasing, True)
+        painter.setClipRect(self.rect())
+        palette = get_palette(self._theme_name)
+        painter.setPen(QColor(palette.text_primary))
+        painter.setFont(self.font())
+        fm = QFontMetrics(self.font())
+        text_width = fm.horizontalAdvance(self._text)
+        draw_rect = QRectF(-self._offset, 0.0, float(max(text_width + 12, self.width())), float(self.height()))
+        painter.drawText(draw_rect, Qt.AlignVCenter | Qt.AlignLeft, self._text)
+        painter.end()
 
 
 class _SelectableCardBase(QFrame):
@@ -137,7 +250,9 @@ class ArtistCard(_SelectableCardBase):
 
 
 class AlbumCard(_SelectableCardBase):
-    """Spotify-style square album artwork card."""
+    """Spotify-style square album artwork card. Clicking opens album tracks; '+' selects whole album."""
+
+    opened = Signal(object)
 
     def __init__(self, result: SearchResult, selected: bool = False, theme_name: str = "dark", parent: QWidget | None = None) -> None:
         super().__init__(result, selected, theme_name, parent)
@@ -161,11 +276,8 @@ class AlbumCard(_SelectableCardBase):
 
         header = QHBoxLayout()
         header.setSpacing(6)
-        title_lbl = QLabel()
-        title_lbl.setObjectName("CardTitle")
-        title_lbl.setText(_elide(title_lbl, result.title, 126))
-        title_lbl.setToolTip(result.title)
-        header.addWidget(title_lbl, 1)
+        self.title_lbl = MarqueeLabel(result.title, theme_name=theme_name, point_size=10.5, bold=True)
+        header.addWidget(self.title_lbl, 1)
         self.select_btn = self._init_select_button()
         header.addWidget(self.select_btn)
         layout.addLayout(header)
@@ -187,7 +299,19 @@ class AlbumCard(_SelectableCardBase):
             desc_lbl.setText(_elide(desc_lbl, result.description, 160))
             layout.addWidget(desc_lbl)
 
+        self.setToolTip(f"{result.title}\nClick to view tracks • Click '+' to select full album")
         self.set_selected(selected)
+
+    def apply_theme(self, theme_name: str) -> None:
+        super().apply_theme(theme_name)
+        self.title_lbl.apply_theme(theme_name)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self.opened.emit(self.result)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
 
 class SongRow(_SelectableCardBase):
@@ -322,59 +446,157 @@ class VideoCard(_SelectableCardBase):
 
 
 class SkeletonCard(QFrame):
-    """Lightweight loading placeholder card for grid views."""
+    """Smooth animated shimmer loading placeholder card for grid views."""
 
-    def __init__(self, *, width: int = 196, thumb_height: int = 140, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        width: int = 196,
+        thumb_height: int = 140,
+        theme_name: str = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("SkeletonCard")
-        self.setFixedWidth(width)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
+        self._width = width
+        self._thumb_height = thumb_height
+        self._theme_name = theme_name
+        self._clock = get_shimmer_clock()
+        self._subscribed = False
+        self.setFixedSize(width, 12 + thumb_height + 10 + 14 + 10 + 11 + 14)
 
-        thumb = QFrame()
-        thumb.setObjectName("SkeletonBlock")
-        thumb.setFixedHeight(thumb_height)
-        layout.addWidget(thumb)
+    def _set_subscribed(self, active: bool) -> None:
+        if active == self._subscribed:
+            return
+        self._subscribed = active
+        if active:
+            self._clock.subscribe(self._on_tick)
+        else:
+            self._clock.unsubscribe(self._on_tick)
 
-        line1 = QFrame()
-        line1.setObjectName("SkeletonBlock")
-        line1.setFixedHeight(14)
-        layout.addWidget(line1)
+    def _on_tick(self, _phase: float) -> None:
+        if self.isVisible():
+            self.update()
 
-        line2 = QFrame()
-        line2.setObjectName("SkeletonBlock")
-        line2.setFixedHeight(11)
-        line2.setMaximumWidth(int(width * 0.65))
-        layout.addWidget(line2)
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._set_subscribed(True)
+
+    def hideEvent(self, event) -> None:
+        self._set_subscribed(False)
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._set_subscribed(False)
+        super().closeEvent(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = get_palette(self._theme_name)
+        base = QColor(p.skeleton_hi)
+        highlight = QColor("#3E3E4C") if p.name == "dark" else QColor("#FFFFFF")
+        phase = self._clock.phase
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        inner_w = float(self.width() - 24)
+        paint_shimmer_rect(
+            painter,
+            QRectF(12.0, 12.0, inner_w, float(self._thumb_height)),
+            phase,
+            base_color=base,
+            highlight_color=highlight,
+            radius=10.0,
+        )
+        y1 = float(12 + self._thumb_height + 10)
+        paint_shimmer_rect(
+            painter,
+            QRectF(12.0, y1, inner_w * 0.85, 14.0),
+            phase,
+            base_color=base,
+            highlight_color=highlight,
+            radius=6.0,
+        )
+        y2 = y1 + 22.0
+        paint_shimmer_rect(
+            painter,
+            QRectF(12.0, y2, inner_w * 0.58, 11.0),
+            phase,
+            base_color=base,
+            highlight_color=highlight,
+            radius=5.0,
+        )
+        painter.end()
 
 
 class SkeletonRow(QFrame):
-    """Lightweight loading placeholder row for list views."""
+    """Smooth animated shimmer loading placeholder row for list views."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, *, theme_name: str = "dark", parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("SkeletonCard")
+        self._theme_name = theme_name
+        self._clock = get_shimmer_clock()
+        self._subscribed = False
         self.setFixedHeight(58)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(12, 8, 12, 8)
-        row.setSpacing(12)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
-        thumb = QFrame()
-        thumb.setObjectName("SkeletonBlock")
-        thumb.setFixedSize(40, 40)
-        row.addWidget(thumb)
+    def _set_subscribed(self, active: bool) -> None:
+        if active == self._subscribed:
+            return
+        self._subscribed = active
+        if active:
+            self._clock.subscribe(self._on_tick)
+        else:
+            self._clock.unsubscribe(self._on_tick)
 
-        col = QVBoxLayout()
-        col.setSpacing(6)
-        l1 = QFrame()
-        l1.setObjectName("SkeletonBlock")
-        l1.setFixedHeight(13)
-        l1.setMaximumWidth(280)
-        l2 = QFrame()
-        l2.setObjectName("SkeletonBlock")
-        l2.setFixedHeight(10)
-        l2.setMaximumWidth(180)
-        col.addWidget(l1)
-        col.addWidget(l2)
-        row.addLayout(col, 1)
+    def _on_tick(self, _phase: float) -> None:
+        if self.isVisible():
+            self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._set_subscribed(True)
+
+    def hideEvent(self, event) -> None:
+        self._set_subscribed(False)
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        self._set_subscribed(False)
+        super().closeEvent(event)
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        p = get_palette(self._theme_name)
+        base = QColor(p.skeleton_hi)
+        highlight = QColor("#3E3E4C") if p.name == "dark" else QColor("#FFFFFF")
+        phase = self._clock.phase
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        paint_shimmer_rect(
+            painter,
+            QRectF(12.0, 9.0, 40.0, 40.0),
+            phase,
+            base_color=base,
+            highlight_color=highlight,
+            radius=6.0,
+        )
+        paint_shimmer_rect(
+            painter,
+            QRectF(64.0, 13.0, min(280.0, max(120.0, self.width() * 0.38)), 13.0),
+            phase,
+            base_color=base,
+            highlight_color=highlight,
+            radius=6.0,
+        )
+        paint_shimmer_rect(
+            painter,
+            QRectF(64.0, 33.0, min(180.0, max(80.0, self.width() * 0.24)), 10.0),
+            phase,
+            base_color=base,
+            highlight_color=highlight,
+            radius=5.0,
+        )
+        painter.end()

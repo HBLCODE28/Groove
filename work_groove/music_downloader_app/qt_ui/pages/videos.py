@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -56,6 +57,14 @@ class VideosPage(QWidget):
         header.addWidget(self.status_label, 1)
         root.addLayout(header)
 
+        self.loading_bar = QProgressBar()
+        self.loading_bar.setObjectName("LoadingProgressBar")
+        self.loading_bar.setRange(0, 0)
+        self.loading_bar.setTextVisible(False)
+        self.loading_bar.setFixedHeight(4)
+        self.loading_bar.setVisible(False)
+        root.addWidget(self.loading_bar)
+
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
@@ -80,14 +89,16 @@ class VideosPage(QWidget):
         self._widgets_by_id.clear()
         _clear_layout(self.content_layout)
         self.status_label.setText("Searching YouTube videos...")
+        self.loading_bar.setVisible(True)
         grid = ResponsiveGrid(min_card_width=284, spacing=16)
-        grid.set_cards([SkeletonCard(width=284, thumb_height=148) for _ in range(6)])
+        grid.set_cards([SkeletonCard(width=284, thumb_height=148, theme_name=self._theme_name) for _ in range(6)])
         self.content_layout.addWidget(grid)
         self.content_layout.addStretch(1)
 
     def show_empty(self, title: str, message: str, *, show_retry: bool = False) -> None:
         self._widgets_by_id.clear()
         _clear_layout(self.content_layout)
+        self.loading_bar.setVisible(False)
         self.status_label.setText(message)
 
         card = QFrame()
@@ -115,6 +126,7 @@ class VideosPage(QWidget):
     def set_results(self, results: list[SearchResult], selected_ids: set[str]) -> None:
         self._widgets_by_id.clear()
         _clear_layout(self.content_layout)
+        self.loading_bar.setVisible(False)
 
         if not results:
             self.show_empty("No videos found", "Try a different search query or paste a direct YouTube link.")

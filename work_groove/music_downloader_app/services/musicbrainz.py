@@ -3,7 +3,9 @@ from __future__ import annotations
 import html
 import logging
 import re
+import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, urlparse
 
 import requests
@@ -20,11 +22,22 @@ class MusicMetadataService:
     def __init__(self) -> None:
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
+        self._thread_local = threading.local()
+        self._cache_lock = threading.Lock()
         self.wiki = wikipediaapi.Wikipedia(language="en", user_agent=USER_AGENT)
+        self._artist_search_cache: dict[tuple[str, int], list[dict]] = {}
         self._deezer_artist_albums_cache: dict[str, list[dict]] = {}
         self._itunes_artist_albums_cache: dict[str, list[dict]] = {}
         self._external_cover_cache: dict[str, str] = {}
         self._wiki_cache: dict[str, dict | None] = {}
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update({"User-Agent": USER_AGENT})
+            self._thread_local.session = sess
+        return sess
 
     def _dedup_title(self, value: str) -> str:
         text = html.unescape(str(value or ""))
@@ -75,13 +88,13 @@ class MusicMetadataService:
                 return 45
         return 0
 
-    def _mb_get(self, endpoint: str, params: dict | None = None) -> dict:
+    def _mb_get(self, endpoint: str, params: dict | None = None, *, timeout: int = 12) -> dict:
         params = dict(params or {})
         params["fmt"] = "json"
-        response = self.session.get(
+        response = self._get_session().get(
             f"{MUSICBRAINZ_BASE}/{endpoint}",
             params=params,
-            timeout=20,
+            timeout=timeout,
         )
         response.raise_for_status()
         return response.json()
@@ -94,12 +107,13 @@ class MusicMetadataService:
         seen_ids: set[str] = set()
 
         for index, query in enumerate((queries[0], relaxed)):
-            if index == 1 and len(results) >= limit and any(
-                self._name_match_score(item.get("name", ""), name) >= 120 for item in results
+            if index == 1 and (
+                len(results) >= 3
+                or any(self._name_match_score(item.get("name", ""), name) >= 90 for item in results)
             ):
                 break
             try:
-                data = self._mb_get("artist", {"query": query, "limit": limit})
+                data = self._mb_get("artist", {"query": query, "limit": limit}, timeout=8)
             except Exception as exc:
                 LOGGER.debug("MusicBrainz artist lookup failed for %s: %s", name, exc)
                 break
@@ -115,10 +129,10 @@ class MusicMetadataService:
 
     def _search_deezer_artists(self, name: str, limit: int) -> list[dict]:
         try:
-            response = self.session.get(
+            response = self._get_session().get(
                 "https://api.deezer.com/search/artist",
                 params={"q": name, "limit": max(limit, 10)},
-                timeout=12,
+                timeout=6,
             )
             response.raise_for_status()
             payload = response.json()
@@ -148,7 +162,7 @@ class MusicMetadataService:
 
     def _search_itunes_artists(self, name: str, limit: int) -> list[dict]:
         try:
-            response = self.session.get(
+            response = self._get_session().get(
                 "https://itunes.apple.com/search",
                 params={
                     "term": name,
@@ -156,7 +170,7 @@ class MusicMetadataService:
                     "entity": "musicArtist",
                     "limit": max(limit, 10),
                 },
-                timeout=12,
+                timeout=6,
             )
             response.raise_for_status()
             payload = response.json()
@@ -183,7 +197,7 @@ class MusicMetadataService:
         return results
 
     def search_artist(self, name: str, limit: int = SEARCH_RESULT_LIMIT) -> list[dict]:
-        """Search artists across MusicBrainz, Deezer, and Apple iTunes.
+        """Search artists across MusicBrainz, Deezer, and Apple iTunes in parallel.
 
         Small and independent artists are often missing from MusicBrainz or have
         incomplete catalogs there. Merging Deezer and iTunes ensures indie and
@@ -193,9 +207,19 @@ class MusicMetadataService:
         if not query:
             return []
 
-        mb_artists = self._search_musicbrainz_artists(query, limit)
-        deezer_artists = self._search_deezer_artists(query, limit)
-        itunes_artists = self._search_itunes_artists(query, limit)
+        cache_key = (self._normalize_search_text(query), limit)
+        with self._cache_lock:
+            cached = self._artist_search_cache.get(cache_key)
+            if cached is not None:
+                return [dict(item) for item in cached]
+
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="groove-artist-search") as pool:
+            f_mb = pool.submit(self._search_musicbrainz_artists, query, limit)
+            f_dz = pool.submit(self._search_deezer_artists, query, limit)
+            f_it = pool.submit(self._search_itunes_artists, query, limit)
+            mb_artists = f_mb.result()
+            deezer_artists = f_dz.result()
+            itunes_artists = f_it.result()
 
         merged_by_key: dict[str, dict] = {}
         ordered_keys: list[str] = []
@@ -251,7 +275,10 @@ class MusicMetadataService:
 
         ranked = [merged_by_key[k] for k in ordered_keys]
         ranked.sort(key=_rank_key, reverse=True)
-        return ranked[:limit]
+        final = ranked[:limit]
+        with self._cache_lock:
+            self._artist_search_cache[cache_key] = [dict(item) for item in final]
+        return final
 
     def _search_deezer_albums(self, album: str, artist: str, limit: int) -> list[dict]:
         query = f'artist:"{artist}" album:"{album}"' if artist else album
@@ -259,10 +286,10 @@ class MusicMetadataService:
         seen: set[str] = set()
         for q in (query, f"{artist} {album}".strip()):
             try:
-                response = self.session.get(
+                response = self._get_session().get(
                     "https://api.deezer.com/search/album",
                     params={"q": q, "limit": max(limit, 10)},
-                    timeout=12,
+                    timeout=8,
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -306,10 +333,10 @@ class MusicMetadataService:
     def _search_itunes_albums(self, album: str, artist: str, limit: int) -> list[dict]:
         term = f"{artist} {album}".strip()
         try:
-            response = self.session.get(
+            response = self._get_session().get(
                 "https://itunes.apple.com/search",
                 params={"term": term, "media": "music", "entity": "album", "limit": max(limit, 10)},
-                timeout=12,
+                timeout=8,
             )
             response.raise_for_status()
             payload = response.json()
@@ -359,33 +386,39 @@ class MusicMetadataService:
         if not album_q:
             return []
 
-        mb_results: list[dict] = []
-        escaped_album = self._escape_lucene(album_q)
-        escaped_artist = self._escape_lucene(artist_q)
-        mb_queries = [f'release:"{escaped_album}" AND artist:"{escaped_artist}"'] if artist_q else [f'release:"{escaped_album}"']
-        if artist_q:
-            mb_queries.append(f"release:({escaped_album}) AND artist:({escaped_artist})")
+        def _search_mb_albums() -> list[dict]:
+            mb_out: list[dict] = []
+            escaped_album = self._escape_lucene(album_q)
+            escaped_artist = self._escape_lucene(artist_q)
+            mb_queries = [f'release:"{escaped_album}" AND artist:"{escaped_artist}"'] if artist_q else [f'release:"{escaped_album}"']
+            if artist_q:
+                mb_queries.append(f"release:({escaped_album}) AND artist:({escaped_artist})")
+            seen_mb: set[str] = set()
+            for idx, query in enumerate(mb_queries):
+                if idx == 1 and mb_out:
+                    break
+                try:
+                    data = self._mb_get("release-group", {"query": query, "limit": limit}, timeout=8)
+                except Exception as exc:
+                    LOGGER.debug("MusicBrainz album lookup failed for %s - %s: %s", artist_q, album_q, exc)
+                    break
+                for item in data.get("release-groups", []) or []:
+                    rg_id = str(item.get("id") or "")
+                    if not rg_id or rg_id in seen_mb:
+                        continue
+                    seen_mb.add(rg_id)
+                    enriched = dict(item)
+                    enriched["_source"] = "musicbrainz"
+                    mb_out.append(enriched)
+            return mb_out
 
-        seen_mb: set[str] = set()
-        for idx, query in enumerate(mb_queries):
-            if idx == 1 and mb_results:
-                break
-            try:
-                data = self._mb_get("release-group", {"query": query, "limit": limit})
-            except Exception as exc:
-                LOGGER.debug("MusicBrainz album lookup failed for %s - %s: %s", artist_q, album_q, exc)
-                break
-            for item in data.get("release-groups", []) or []:
-                rg_id = str(item.get("id") or "")
-                if not rg_id or rg_id in seen_mb:
-                    continue
-                seen_mb.add(rg_id)
-                enriched = dict(item)
-                enriched["_source"] = "musicbrainz"
-                mb_results.append(enriched)
-
-        deezer_results = self._search_deezer_albums(album_q, artist_q, limit)
-        itunes_results = self._search_itunes_albums(album_q, artist_q, limit)
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="groove-album-search") as pool:
+            f_mb = pool.submit(_search_mb_albums)
+            f_dz = pool.submit(self._search_deezer_albums, album_q, artist_q, limit)
+            f_it = pool.submit(self._search_itunes_albums, album_q, artist_q, limit)
+            mb_results = f_mb.result()
+            deezer_results = f_dz.result()
+            itunes_results = f_it.result()
 
         merged: list[dict] = []
         seen_keys: set[tuple[str, str]] = set()
@@ -414,10 +447,10 @@ class MusicMetadataService:
         seen: set[str] = set()
         for q in (query, f"{artist} {song}".strip()):
             try:
-                response = self.session.get(
+                response = self._get_session().get(
                     "https://api.deezer.com/search/track",
                     params={"q": q, "limit": max(limit, 10)},
-                    timeout=12,
+                    timeout=8,
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -469,10 +502,10 @@ class MusicMetadataService:
     def _search_itunes_recordings(self, song: str, artist: str, limit: int) -> list[dict]:
         term = f"{artist} {song}".strip()
         try:
-            response = self.session.get(
+            response = self._get_session().get(
                 "https://itunes.apple.com/search",
                 params={"term": term, "media": "music", "entity": "song", "limit": max(limit, 10)},
-                timeout=12,
+                timeout=8,
             )
             response.raise_for_status()
             payload = response.json()
@@ -528,40 +561,47 @@ class MusicMetadataService:
         if not song_q:
             return []
 
-        mb_results: list[dict] = []
-        escaped_song = self._escape_lucene(song_q)
-        escaped_artist = self._escape_lucene(artist_q)
-        mb_queries = [f'recording:"{escaped_song}" AND artist:"{escaped_artist}"'] if artist_q else [f'recording:"{escaped_song}"']
-        if artist_q:
-            mb_queries.append(f"recording:({escaped_song}) AND artist:({escaped_artist})")
+        def _search_mb_recordings() -> list[dict]:
+            mb_out: list[dict] = []
+            escaped_song = self._escape_lucene(song_q)
+            escaped_artist = self._escape_lucene(artist_q)
+            mb_queries = [f'recording:"{escaped_song}" AND artist:"{escaped_artist}"'] if artist_q else [f'recording:"{escaped_song}"']
+            if artist_q:
+                mb_queries.append(f"recording:({escaped_song}) AND artist:({escaped_artist})")
+            seen_mb: set[str] = set()
+            for idx, query in enumerate(mb_queries):
+                if idx == 1 and mb_out:
+                    break
+                try:
+                    data = self._mb_get(
+                        "recording",
+                        {
+                            "query": query,
+                            "inc": "releases+artist-credits",
+                            "limit": limit,
+                        },
+                        timeout=8,
+                    )
+                except Exception as exc:
+                    LOGGER.debug("MusicBrainz recording lookup failed for %s - %s: %s", artist_q, song_q, exc)
+                    break
+                for item in data.get("recordings", []) or []:
+                    rec_id = str(item.get("id") or "")
+                    if not rec_id or rec_id in seen_mb:
+                        continue
+                    seen_mb.add(rec_id)
+                    enriched = dict(item)
+                    enriched["_source"] = "musicbrainz"
+                    mb_out.append(enriched)
+            return mb_out
 
-        seen_mb: set[str] = set()
-        for idx, query in enumerate(mb_queries):
-            if idx == 1 and mb_results:
-                break
-            try:
-                data = self._mb_get(
-                    "recording",
-                    {
-                        "query": query,
-                        "inc": "releases+artist-credits",
-                        "limit": limit,
-                    },
-                )
-            except Exception as exc:
-                LOGGER.debug("MusicBrainz recording lookup failed for %s - %s: %s", artist_q, song_q, exc)
-                break
-            for item in data.get("recordings", []) or []:
-                rec_id = str(item.get("id") or "")
-                if not rec_id or rec_id in seen_mb:
-                    continue
-                seen_mb.add(rec_id)
-                enriched = dict(item)
-                enriched["_source"] = "musicbrainz"
-                mb_results.append(enriched)
-
-        deezer_results = self._search_deezer_recordings(song_q, artist_q, limit)
-        itunes_results = self._search_itunes_recordings(song_q, artist_q, limit)
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="groove-song-search") as pool:
+            f_mb = pool.submit(_search_mb_recordings)
+            f_dz = pool.submit(self._search_deezer_recordings, song_q, artist_q, limit)
+            f_it = pool.submit(self._search_itunes_recordings, song_q, artist_q, limit)
+            mb_results = f_mb.result()
+            deezer_results = f_dz.result()
+            itunes_results = f_it.result()
 
         merged: list[dict] = []
         seen_keys: set[tuple[str, str]] = set()
@@ -600,10 +640,10 @@ class MusicMetadataService:
     def _get_deezer_release_groups(self, deezer_artist_id: str, release_type: str) -> list[dict]:
         if deezer_artist_id not in self._deezer_artist_albums_cache:
             try:
-                response = self.session.get(
+                response = self._get_session().get(
                     f"https://api.deezer.com/artist/{deezer_artist_id}/albums",
                     params={"limit": 100},
-                    timeout=15,
+                    timeout=12,
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -653,10 +693,10 @@ class MusicMetadataService:
     def _get_itunes_release_groups(self, itunes_artist_id: str, release_type: str) -> list[dict]:
         if itunes_artist_id not in self._itunes_artist_albums_cache:
             try:
-                response = self.session.get(
+                response = self._get_session().get(
                     "https://itunes.apple.com/lookup",
                     params={"id": itunes_artist_id, "entity": "album", "limit": 100},
-                    timeout=15,
+                    timeout=12,
                 )
                 response.raise_for_status()
                 payload = response.json()

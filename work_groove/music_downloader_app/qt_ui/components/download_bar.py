@@ -104,6 +104,7 @@ class DownloadActivityBar(QFrame):
         root.addLayout(right, 0)
 
         self.apply_theme(theme_name)
+        self.setVisible(False)
 
     def _on_pause_resume(self) -> None:
         if self._paused:
@@ -135,16 +136,19 @@ class DownloadActivityBar(QFrame):
         if active_item is None:
             self._active_item_id = None
             self.artwork.set_url(None)
-            self.title_label.setText("No active downloads")
+            self.title_label.setText("")
             self.format_pill.setVisible(False)
-            self.status_label.setText(snapshot.summary_message or "Queue is idle")
+            self.status_label.setText("")
             self.step_label.setText("")
-            self.progress_bar.setValue(int(snapshot.overall_progress or 0) if snapshot.items else 0)
-            self.percent_label.setText(f"{int(snapshot.overall_progress or 0)}%" if snapshot.items else "")
+            self.progress_bar.setValue(0)
+            self.percent_label.setText("")
             self.pause_resume_btn.setEnabled(False)
             self.cancel_btn.setEnabled(False)
             self._update_pause_button_icon()
+            self.setVisible(False)
             return
+
+        self.setVisible(True)
 
         self._active_item_id = active_item.id
         self.artwork.set_url(active_item.source.thumbnail_url)

@@ -5,6 +5,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -42,8 +43,12 @@ class MusicPage(QWidget):
 
     result_toggled = Signal(str)
     artist_opened = Signal(object)       # SearchResult
+    album_opened = Signal(object)        # SearchResult
     download_all_artist = Signal(object) # SearchResult
+    download_all_album = Signal(object)  # SearchResult
+    select_all_album_tracks = Signal()
     back_from_artist = Signal()
+    back_from_album = Signal()
     clear_selection = Signal()
     review_downloads = Signal()
     retry_requested = Signal()
@@ -53,6 +58,9 @@ class MusicPage(QWidget):
         self.setObjectName("Page")
         self._theme_name = theme_name
         self._widgets_by_id: dict[str, QWidget] = {}
+        self._saved_artists: list[SearchResult] = []
+        self._album_select_all_btn: QPushButton | None = None
+        self._album_track_count = 0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 14)
@@ -68,6 +76,14 @@ class MusicPage(QWidget):
         header.addSpacing(12)
         header.addWidget(self.status_label, 1)
         root.addLayout(header)
+
+        self.loading_bar = QProgressBar()
+        self.loading_bar.setObjectName("LoadingProgressBar")
+        self.loading_bar.setRange(0, 0)
+        self.loading_bar.setTextVisible(False)
+        self.loading_bar.setFixedHeight(4)
+        self.loading_bar.setVisible(False)
+        root.addWidget(self.loading_bar)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -89,22 +105,34 @@ class MusicPage(QWidget):
 
         self.show_empty("Discover music", "Use the search bar above to find artists, albums, or songs.")
 
+    def set_loading(self, active: bool, status_text: str | None = None) -> None:
+        self.loading_bar.setVisible(active)
+        if status_text is not None:
+            self.status_label.setText(status_text)
+
+    def set_saved_artists(self, artists: list[SearchResult]) -> None:
+        self._saved_artists = list(artists)
+
     def show_loading(self, mode: str) -> None:
         self._widgets_by_id.clear()
+        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
+        self.loading_bar.setVisible(True)
         self.status_label.setText("Searching music catalogs...")
         if mode == "song":
             for _ in range(6):
-                self.content_layout.addWidget(SkeletonRow())
+                self.content_layout.addWidget(SkeletonRow(theme_name=self._theme_name))
         else:
             grid = ResponsiveGrid(min_card_width=192, spacing=16)
-            grid.set_cards([SkeletonCard(width=188, thumb_height=148) for _ in range(8)])
+            grid.set_cards([SkeletonCard(width=188, thumb_height=148, theme_name=self._theme_name) for _ in range(8)])
             self.content_layout.addWidget(grid)
         self.content_layout.addStretch(1)
 
     def show_empty(self, title: str, message: str, *, show_retry: bool = False) -> None:
         self._widgets_by_id.clear()
+        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
+        self.loading_bar.setVisible(False)
         self.status_label.setText(message)
 
         card = QFrame()
@@ -127,11 +155,28 @@ class MusicPage(QWidget):
             c.addSpacing(4)
             c.addWidget(retry_btn, 0, Qt.AlignLeft)
         self.content_layout.addWidget(card)
+
+        if self._saved_artists and not show_retry:
+            sec = QLabel("Your artists")
+            sec.setObjectName("SectionTitle")
+            self.content_layout.addWidget(sec)
+            grid = ResponsiveGrid(min_card_width=196, spacing=16)
+            cards: list[QWidget] = []
+            for art in self._saved_artists[:8]:
+                ac = ArtistCard(art, selected=False, theme_name=self._theme_name)
+                ac.select_btn.setVisible(False)
+                ac.opened.connect(self.artist_opened.emit)
+                cards.append(ac)
+            grid.set_cards(cards)
+            self.content_layout.addWidget(grid)
+
         self.content_layout.addStretch(1)
 
     def set_results(self, results: list[SearchResult], selected_ids: set[str], mode: str) -> None:
         self._widgets_by_id.clear()
+        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
+        self.loading_bar.setVisible(False)
 
         if not results:
             self.show_empty("No results found", "Try a different artist, album, or song spelling.")
@@ -168,6 +213,7 @@ class MusicPage(QWidget):
             for res in albums:
                 card = AlbumCard(res, selected=res.id in selected_ids, theme_name=self._theme_name)
                 card.toggled.connect(self.result_toggled.emit)
+                card.opened.connect(self.album_opened.emit)
                 self._widgets_by_id[res.id] = card
                 cards.append(card)
             grid.set_cards(cards)
@@ -220,11 +266,13 @@ class MusicPage(QWidget):
 
     def show_artist_loading(self, artist: SearchResult) -> None:
         self._widgets_by_id.clear()
+        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
+        self.loading_bar.setVisible(True)
         self.status_label.setText(f"Loading albums and singles for {artist.title}...")
         self._add_artist_header(artist, allow_download_all=False)
         grid = ResponsiveGrid(min_card_width=188, spacing=16)
-        grid.set_cards([SkeletonCard(width=188, thumb_height=148) for _ in range(6)])
+        grid.set_cards([SkeletonCard(width=188, thumb_height=148, theme_name=self._theme_name) for _ in range(6)])
         self.content_layout.addWidget(grid)
         self.content_layout.addStretch(1)
 
@@ -234,10 +282,19 @@ class MusicPage(QWidget):
         albums: list[SearchResult],
         singles: list[SearchResult],
         selected_ids: set[str],
+        *,
+        checking_updates: bool = False,
     ) -> None:
         self._widgets_by_id.clear()
+        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
-        self.status_label.setText(f"{artist.title} — {len(albums)} album(s), {len(singles)} single(s)")
+        self.loading_bar.setVisible(checking_updates)
+        if checking_updates:
+            self.status_label.setText(
+                f"{artist.title} — {len(albums)} album(s), {len(singles)} single(s) (checking for new releases...)"
+            )
+        else:
+            self.status_label.setText(f"{artist.title} — {len(albums)} album(s), {len(singles)} single(s)")
         self._add_artist_header(artist, allow_download_all=True)
 
         if albums:
@@ -249,6 +306,7 @@ class MusicPage(QWidget):
             for res in albums:
                 card = AlbumCard(res, selected=res.id in selected_ids, theme_name=self._theme_name)
                 card.toggled.connect(self.result_toggled.emit)
+                card.opened.connect(self.album_opened.emit)
                 self._widgets_by_id[res.id] = card
                 cards.append(card)
             grid.set_cards(cards)
@@ -327,11 +385,187 @@ class MusicPage(QWidget):
 
         self.content_layout.addWidget(hero)
 
+    def show_album_loading(self, album: SearchResult, *, back_label: str = "Back to results") -> None:
+        self._widgets_by_id.clear()
+        self._album_select_all_btn = None
+        self._album_track_count = 0
+        _clear_layout(self.content_layout)
+        self.loading_bar.setVisible(True)
+        self.status_label.setText(f"Loading tracklist for {album.title}...")
+        self._add_album_header(album, track_count=None, total_duration="", back_label=back_label, allow_actions=False)
+        for _ in range(7):
+            self.content_layout.addWidget(SkeletonRow(theme_name=self._theme_name))
+        self.content_layout.addStretch(1)
+
+    def show_album_detail(
+        self,
+        album: SearchResult,
+        tracks: list[SearchResult],
+        selected_ids: set[str],
+        *,
+        back_label: str = "Back to results",
+        total_duration: str = "",
+    ) -> None:
+        self._widgets_by_id.clear()
+        self._album_track_count = len(tracks)
+        _clear_layout(self.content_layout)
+        self.loading_bar.setVisible(False)
+        self.status_label.setText(f"{album.title} — {len(tracks)} track{'s' if len(tracks) != 1 else ''}")
+        self._add_album_header(
+            album,
+            track_count=len(tracks),
+            total_duration=total_duration,
+            back_label=back_label,
+            allow_actions=bool(tracks),
+        )
+
+        if tracks:
+            col_hdr = QHBoxLayout()
+            col_hdr.setContentsMargins(12, 4, 12, 4)
+            col_hdr.setSpacing(12)
+            h_num = QLabel("#")
+            h_num.setObjectName("SmallMuted")
+            h_num.setFixedWidth(26)
+            h_num.setAlignment(Qt.AlignRight)
+            h_art = QLabel("")
+            h_art.setFixedWidth(42)
+            h_title = QLabel("Title")
+            h_title.setObjectName("SmallMuted")
+            h_album = QLabel("Album")
+            h_album.setObjectName("SmallMuted")
+            h_dur = QLabel("Duration")
+            h_dur.setObjectName("SmallMuted")
+            h_dur.setFixedWidth(54)
+            h_dur.setAlignment(Qt.AlignRight)
+            h_add = QLabel("")
+            h_add.setFixedWidth(28)
+            col_hdr.addWidget(h_num)
+            col_hdr.addWidget(h_art)
+            col_hdr.addWidget(h_title, 3)
+            col_hdr.addWidget(h_album, 2)
+            col_hdr.addWidget(h_dur)
+            col_hdr.addWidget(h_add)
+            self.content_layout.addLayout(col_hdr)
+
+            list_wrap = QVBoxLayout()
+            list_wrap.setSpacing(4)
+            for idx, track in enumerate(tracks, start=1):
+                pos = int(track.raw_data.get("_track_number") or idx)
+                row = SongRow(pos, track, selected=track.id in selected_ids, theme_name=self._theme_name)
+                row.toggled.connect(self.result_toggled.emit)
+                self._widgets_by_id[track.id] = row
+                list_wrap.addWidget(row)
+            self.content_layout.addLayout(list_wrap)
+        else:
+            empty = QFrame()
+            empty.setObjectName("SurfaceCard")
+            el = QVBoxLayout(empty)
+            el.setContentsMargins(20, 18, 20, 18)
+            el.addWidget(QLabel("Could not load tracks for this album."))
+            self.content_layout.addWidget(empty)
+
+        self.content_layout.addStretch(1)
+        self._update_album_select_all_label(selected_ids)
+        self.selection_bar.update_count(len(selected_ids))
+
+    def _add_album_header(
+        self,
+        album: SearchResult,
+        *,
+        track_count: int | None,
+        total_duration: str,
+        back_label: str,
+        allow_actions: bool,
+    ) -> None:
+        palette = get_palette(self._theme_name)
+
+        back_row = QHBoxLayout()
+        back_btn = QPushButton(back_label)
+        back_btn.setObjectName("GhostButton")
+        back_btn.setCursor(Qt.PointingHandCursor)
+        back_btn.setIcon(get_icon("arrow_left", color=palette.text_secondary, size=16))
+        back_btn.setIconSize(QSize(16, 16))
+        back_btn.clicked.connect(self.back_from_album.emit)
+        back_row.addWidget(back_btn)
+        back_row.addStretch(1)
+        self.content_layout.addLayout(back_row)
+
+        hero = QFrame()
+        hero.setObjectName("HomeHero")
+        hl = QHBoxLayout(hero)
+        hl.setContentsMargins(22, 20, 22, 20)
+        hl.setSpacing(20)
+
+        art = ArtworkView(
+            width=144,
+            height=144,
+            url=album.thumbnail_url,
+            circle=False,
+            radius=10,
+            placeholder_icon="disc",
+        )
+        hl.addWidget(art)
+
+        col = QVBoxLayout()
+        col.setSpacing(6)
+        kind = str(album.raw_data.get("_requested_type") or album.raw_data.get("primary-type") or "ALBUM").upper()
+        kind_lbl = QLabel(kind)
+        kind_lbl.setObjectName("SmallMuted")
+        col.addWidget(kind_lbl)
+
+        title_lbl = QLabel(album.title)
+        title_lbl.setObjectName("PageTitle")
+        title_lbl.setWordWrap(True)
+        col.addWidget(title_lbl)
+
+        year = str(album.raw_data.get("first-release-date") or "")[:4]
+        meta_parts = [p for p in (album.artist_name or "", year) if p]
+        if track_count is not None:
+            meta_parts.append(f"{track_count} song{'s' if track_count != 1 else ''}")
+        if total_duration:
+            meta_parts.append(total_duration)
+        meta_lbl = QLabel(" • ".join(meta_parts) or "Album")
+        meta_lbl.setObjectName("Muted")
+        col.addWidget(meta_lbl)
+
+        col.addSpacing(6)
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+
+        dl_all_btn = QPushButton("Download all")
+        dl_all_btn.setObjectName("PrimaryButton")
+        dl_all_btn.setCursor(Qt.PointingHandCursor)
+        dl_all_btn.setEnabled(allow_actions)
+        dl_all_btn.setIcon(get_icon("download", color="#FFFFFF", size=16))
+        dl_all_btn.setIconSize(QSize(16, 16))
+        dl_all_btn.clicked.connect(lambda: self.download_all_album.emit(album))
+        btn_row.addWidget(dl_all_btn)
+
+        select_all_btn = QPushButton("Select all songs")
+        select_all_btn.setCursor(Qt.PointingHandCursor)
+        select_all_btn.setEnabled(allow_actions)
+        select_all_btn.clicked.connect(self.select_all_album_tracks.emit)
+        self._album_select_all_btn = select_all_btn
+        btn_row.addWidget(select_all_btn)
+
+        btn_row.addStretch(1)
+        col.addLayout(btn_row)
+        hl.addLayout(col, 1)
+
+        self.content_layout.addWidget(hero)
+
+    def _update_album_select_all_label(self, selected_ids: set[str]) -> None:
+        if self._album_select_all_btn is None or self._album_track_count <= 0:
+            return
+        all_selected = len(selected_ids) >= self._album_track_count
+        self._album_select_all_btn.setText("Deselect all" if all_selected else "Select all songs")
+
     def update_selection(self, selected_ids: set[str], *, busy: bool = False) -> None:
         """Update selected state in place without rebuilding any cards or rows."""
         for result_id, widget in self._widgets_by_id.items():
             if hasattr(widget, "set_selected"):
                 widget.set_selected(result_id in selected_ids)  # type: ignore[attr-defined]
+        self._update_album_select_all_label(selected_ids)
         self.selection_bar.update_count(len(selected_ids), busy=busy)
 
     def apply_theme(self, theme_name: str) -> None:

@@ -803,7 +803,11 @@ class DownloadService:
         song = item.source.raw_data
         artist_name = item.source.artist_name or "Unknown Artist"
         title = clean_track_title(song.get("_clean_title") or song.get("title", item.source.title), artist_name)
-        folder = self.settings.download_folder / safe_name(artist_name) / "Singles"
+        album_folder = str(song.get("_album_folder") or "").strip()
+        if album_folder:
+            folder = self.settings.download_folder / safe_name(artist_name) / safe_name(album_folder)
+        else:
+            folder = self.settings.download_folder / safe_name(artist_name) / "Singles"
 
         cover_url = song.get("_cover_url")
         releases = song.get("releases", [])
@@ -850,6 +854,8 @@ class DownloadService:
                 artist_name=artist_name,
                 album_title=release_title,
                 album_artist=artist_name,
+                track_number=song.get("_track_number"),
+                track_total=song.get("_total_tracks"),
                 date=release_date,
                 musicbrainz_release_group_id=release_group_id,
                 musicbrainz_recording_id=song.get("id") or item.source.musicbrainz_id,

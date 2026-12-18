@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -42,6 +43,7 @@ from music_downloader_app.qt_ui.pages.music import MusicPage
 from music_downloader_app.qt_ui.pages.settings import SettingsPage
 from music_downloader_app.qt_ui.pages.videos import VideosPage
 from music_downloader_app.qt_ui.theme import build_stylesheet
+from music_downloader_app.services.artist_cache import ArtistCacheService
 from music_downloader_app.services.downloads import DownloadService
 from music_downloader_app.services.history import HistoryService
 from music_downloader_app.services.musicbrainz import MusicMetadataService
@@ -119,6 +121,7 @@ class MusicDownloaderQtApp(QMainWindow):
         self.settings_service = SettingsService()
         self.settings = self.settings_service.load()
         self.history_service = HistoryService()
+        self.artist_cache = ArtistCacheService()
         self.metadata_service = MusicMetadataService()
         self.youtube_service = YouTubeService()
         self.event_queue: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -134,12 +137,17 @@ class MusicDownloaderQtApp(QMainWindow):
         self.last_music_mode = "artist"
         self.search_results: list[SearchResult] = []
         self.artist_detail_artist: SearchResult | None = None
+        self.artist_detail_albums: list[SearchResult] = []
+        self.artist_detail_singles: list[SearchResult] = []
         self.artist_detail_results: list[SearchResult] = []
+        self.album_detail_album: SearchResult | None = None
+        self.album_detail_tracks: list[SearchResult] = []
         self.selected_ids: set[str] = set()
         self.video_results: list[SearchResult] = []
         self.selected_video_ids: set[str] = set()
         self._recorded_completed_ids: set[str] = {entry.id for entry in self.history_service.load_history()}
         self._review_busy = False
+        self._active_loading_ops = 0
         self._pending_track_prompt_event: threading.Event | None = None
         self._pending_track_prompt_result: tuple[str, str | None] = ("skip", None)
 
@@ -153,6 +161,7 @@ class MusicDownloaderQtApp(QMainWindow):
         self.toast.apply_theme(self.settings.theme)
 
         self._refresh_history_views()
+        self.music_page.show_empty("Discover music", "Use the search bar above to find artists, albums, or songs.")
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.poll_events)
@@ -235,11 +244,16 @@ class MusicDownloaderQtApp(QMainWindow):
         self.home_page.open_history.connect(lambda: self.show_screen("history"))
         self.home_page.replay_search.connect(self._on_replay_search)
         self.home_page.open_path.connect(self.open_local_path)
+        self.home_page.artist_opened.connect(self.open_artist_detail)
 
         self.music_page.result_toggled.connect(self.toggle_result)
         self.music_page.artist_opened.connect(self.open_artist_detail)
+        self.music_page.album_opened.connect(self.open_album_detail)
         self.music_page.download_all_artist.connect(self.download_all_for_artist)
+        self.music_page.download_all_album.connect(self.download_all_for_album)
+        self.music_page.select_all_album_tracks.connect(self.toggle_select_all_album_tracks)
         self.music_page.back_from_artist.connect(self.close_artist_detail)
+        self.music_page.back_from_album.connect(self.close_album_detail)
         self.music_page.clear_selection.connect(self.clear_music_selection)
         self.music_page.review_downloads.connect(self.add_selected_results_to_queue)
         self.music_page.retry_requested.connect(self.start_search)
@@ -350,6 +364,15 @@ class MusicDownloaderQtApp(QMainWindow):
             self.header.song_input.setText(recent.song)
             self.start_search()
 
+    def _begin_loading(self) -> None:
+        self._active_loading_ops += 1
+        self.header.set_loading(True)
+
+    def _end_loading(self) -> None:
+        self._active_loading_ops = max(0, self._active_loading_ops - 1)
+        if self._active_loading_ops == 0:
+            self.header.set_loading(False)
+
     # ── Music Search ────────────────────────────────────────────────────
 
     def start_search(self) -> None:
@@ -376,8 +399,13 @@ class MusicDownloaderQtApp(QMainWindow):
 
         self.show_screen("music")
         self.artist_detail_artist = None
+        self.artist_detail_albums = []
+        self.artist_detail_singles = []
         self.artist_detail_results = []
+        self.album_detail_album = None
+        self.album_detail_tracks = []
         self.header.set_searching(True)
+        self._begin_loading()
         self.selected_ids.clear()
         self.music_page.selection_bar.update_count(0)
         self.music_page.show_loading(filters.mode)
@@ -395,17 +423,29 @@ class MusicDownloaderQtApp(QMainWindow):
         try:
             if filters.mode == "artist":
                 raw = self.metadata_service.search_artist(filters.artist)
-                results = [self._build_artist_result(item) for item in raw]
+                if raw:
+                    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="groove-build-artist") as pool:
+                        results = list(pool.map(self._build_artist_result, raw))
+                else:
+                    results = []
                 if not results:
                     yt_tracks = self.youtube_service.search(f"{filters.artist} music", 8)
                     if yt_tracks:
                         results = [self._build_youtube_artist_result(filters.artist, yt_tracks)]
             elif filters.mode == "album":
                 raw = self.metadata_service.search_album(filters.album, filters.artist)
-                results = [self._build_album_result(item, filters.artist) for item in raw]
+                if raw:
+                    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="groove-build-album") as pool:
+                        results = list(pool.map(lambda item: self._build_album_result(item, filters.artist), raw))
+                else:
+                    results = []
             else:
                 raw = self.metadata_service.search_recording(filters.song, filters.artist)
-                results = [self._build_song_result(item, filters.artist) for item in raw]
+                if raw:
+                    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="groove-build-song") as pool:
+                        results = list(pool.map(lambda item: self._build_song_result(item, filters.artist), raw))
+                else:
+                    results = []
                 if not results:
                     yt_songs = self.youtube_service.search(f"{filters.artist} {filters.song}", 5)
                     results = [self._build_youtube_song_result(item, filters.artist) for item in yt_songs]
@@ -425,6 +465,7 @@ class MusicDownloaderQtApp(QMainWindow):
 
         self.show_screen("videos")
         self.header.set_searching(True)
+        self._begin_loading()
         self.selected_video_ids.clear()
         self.videos_page.selection_bar.update_count(0)
         self.videos_page.show_loading()
@@ -528,24 +569,17 @@ class MusicDownloaderQtApp(QMainWindow):
 
     def _build_artist_result(self, artist: dict) -> SearchResult:
         name = artist.get("name", "Unknown Artist")
-        fallback_ids = self._artist_fallback_ids(artist)
-        youtube = self.youtube_service.search(f"{name} most popular songs", 2)
-        albums = self.metadata_service.get_release_groups_for_artist(
-            artist["id"], "album", fallback_ids=fallback_ids
-        )[:4]
-        singles = self.metadata_service.get_release_groups_for_artist(
-            artist["id"], "single", fallback_ids=fallback_ids
-        )[:4]
-        wiki_image = None if artist.get("_image_url") else self.metadata_service.get_wikipedia_image_url(name)
-        album_cover = next((item.get("_cover_url") for item in albums + singles if item.get("_cover_url")), None)
-        description = self.metadata_service.get_wikipedia_summary(name)
-        if description == "No description available.":
-            genre = artist.get("_genre")
-            source = str(artist.get("_source") or "").title()
-            if genre and source:
-                description = f"{genre} artist found via {source}."
-            elif source:
-                description = f"Artist found via {source}."
+        image_url = artist.get("_image_url")
+        if not image_url:
+            image_url = self.metadata_service.get_wikipedia_image_url(name)
+        genre = artist.get("_genre")
+        source = str(artist.get("_source") or "").title()
+        if genre and source:
+            description = f"{genre} artist found via {source}."
+        elif source:
+            description = f"Artist found via {source}."
+        else:
+            description = ""
         raw_data = dict(artist)
         raw_data["_media_format"] = "mp3"
         return SearchResult(
@@ -554,11 +588,8 @@ class MusicDownloaderQtApp(QMainWindow):
             title=name,
             subtitle=self._artist_subtitle(artist),
             description=description,
-            metadata_lines=[
-                f"Albums: {', '.join(item.get('title', 'Unknown') for item in albums) or 'Not available'}",
-                f"Singles: {', '.join(item.get('title', 'Unknown') for item in singles) or 'Not available'}",
-            ],
-            thumbnail_url=artist.get("_image_url") or wiki_image or album_cover or (youtube[0]["thumbnail_url"] if youtube else None),
+            metadata_lines=[],
+            thumbnail_url=image_url,
             artist_name=name,
             musicbrainz_id=artist.get("id"),
             raw_data=raw_data,
@@ -567,21 +598,18 @@ class MusicDownloaderQtApp(QMainWindow):
     def _build_album_result(self, album: dict, artist_name: str) -> SearchResult:
         title = album.get("title", "Unknown Album")
         effective_artist = str(album.get("_artist_name") or artist_name).strip() or artist_name
-        tracks = self.metadata_service.get_tracks_from_release_group(album["id"])
         cover_image = album.get("_cover_url") or self.metadata_service.get_cover_url(album["id"])
-        wiki_image = None if cover_image else self.metadata_service.get_wikipedia_image_url(effective_artist)
         raw_data = dict(album)
         raw_data["_media_format"] = "mp3"
+        primary_type = str(album.get("primary-type") or "Album")
         return SearchResult(
             id=uuid4().hex,
             result_type="Album",
             title=title,
             subtitle=f"{effective_artist} - {album.get('first-release-date') or 'Unknown date'}",
-            description=f"{len(tracks)} tracks" if tracks else "Album",
-            metadata_lines=[
-                f"Tracks: {', '.join(track['title'] for track in tracks[:8]) or 'Not available'}",
-            ],
-            thumbnail_url=cover_image or wiki_image,
+            description=primary_type,
+            metadata_lines=[],
+            thumbnail_url=cover_image,
             artist_name=effective_artist,
             musicbrainz_id=album.get("id"),
             raw_data=raw_data,
@@ -642,25 +670,95 @@ class MusicDownloaderQtApp(QMainWindow):
     # ── Artist Detail View ──────────────────────────────────────────────
 
     def open_artist_detail(self, artist: SearchResult) -> None:
+        self.show_screen("music")
+        self.album_detail_album = None
+        self.album_detail_tracks = []
         self.artist_detail_artist = artist
+        self.artist_detail_albums = []
+        self.artist_detail_singles = []
         self.artist_detail_results = []
         self.selected_ids.clear()
         self.music_page.selection_bar.update_count(0)
-        self.music_page.show_artist_loading(artist)
-        threading.Thread(target=self._load_artist_catalog_worker, args=(artist,), daemon=True).start()
 
-    def _load_artist_catalog_worker(self, artist: SearchResult) -> None:
+        cached = self.artist_cache.get_cached_catalog(artist)
+        had_cache = cached is not None
+        if cached is not None:
+            cached_art, cached_albums, cached_singles = cached
+            if cached_art is not None:
+                # Preserve the current artist.id so background worker replies match cleanly
+                artist = replace(
+                    cached_art,
+                    id=artist.id,
+                    thumbnail_url=artist.thumbnail_url or cached_art.thumbnail_url,
+                )
+                self.artist_detail_artist = artist
+            self.artist_detail_albums = list(cached_albums)
+            self.artist_detail_singles = list(cached_singles)
+            self.artist_detail_results = list(cached_albums) + list(cached_singles)
+            self.music_page.show_artist_detail(
+                artist,
+                self.artist_detail_albums,
+                self.artist_detail_singles,
+                self.selected_ids,
+                checking_updates=True,
+            )
+        else:
+            self.music_page.show_artist_loading(artist)
+
+        self._begin_loading()
+        threading.Thread(
+            target=self._load_artist_catalog_worker,
+            args=(artist, had_cache),
+            daemon=True,
+        ).start()
+
+    def _load_artist_catalog_worker(self, artist: SearchResult, had_cache: bool = False) -> None:
         try:
+            resolved_artist = artist
             artist_name = artist.title
-            fallback_ids = self._artist_fallback_ids(artist.raw_data)
+
+            # If opened from a saved artist stub without an ID, resolve the artist ID first
+            if not resolved_artist.musicbrainz_id:
+                matches = self.metadata_service.search_artist(artist_name, limit=1)
+                if matches:
+                    built = self._build_artist_result(matches[0])
+                    resolved_artist = replace(
+                        built,
+                        id=artist.id,
+                        thumbnail_url=built.thumbnail_url or artist.thumbnail_url,
+                    )
+
+            fallback_ids = self._artist_fallback_ids(resolved_artist.raw_data)
             album_results: list[SearchResult] = []
             single_results: list[SearchResult] = []
 
-            if artist.musicbrainz_id and not str(artist.musicbrainz_id).startswith("youtube:"):
-                for release_type in ("album", "ep"):
-                    for rel in self.metadata_service.get_release_groups_for_artist(
-                        artist.musicbrainz_id, release_type, fallback_ids=fallback_ids
-                    ):
+            if resolved_artist.musicbrainz_id and not str(resolved_artist.musicbrainz_id).startswith("youtube:"):
+                def _fetch_type(rtype: str) -> list[dict]:
+                    return self.metadata_service.get_release_groups_for_artist(
+                        resolved_artist.musicbrainz_id or "",
+                        rtype,
+                        fallback_ids=fallback_ids,
+                    )
+
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="groove-artist-cat") as pool:
+                    f_albums = pool.submit(_fetch_type, "album")
+                    f_eps = pool.submit(_fetch_type, "ep")
+                    f_singles = pool.submit(_fetch_type, "single")
+                    f_wiki = (
+                        pool.submit(self.metadata_service.get_wikipedia_summary, artist_name)
+                        if not resolved_artist.description or resolved_artist.description.startswith("Artist found via")
+                        else None
+                    )
+                    raw_albums = f_albums.result()
+                    raw_eps = f_eps.result()
+                    raw_singles = f_singles.result()
+                    wiki_summary = f_wiki.result() if f_wiki is not None else None
+
+                if wiki_summary and wiki_summary != "No description available.":
+                    resolved_artist = replace(resolved_artist, description=wiki_summary)
+
+                for release_type, raw_list in (("album", raw_albums), ("ep", raw_eps)):
+                    for rel in raw_list:
                         rel_copy = dict(rel)
                         rel_copy["_requested_type"] = release_type
                         rel_copy["_artist_name"] = artist_name
@@ -674,16 +772,14 @@ class MusicDownloaderQtApp(QMainWindow):
                                 subtitle=f"{artist_name} - {rel_copy.get('first-release-date') or 'Unknown date'}",
                                 description=release_type.upper(),
                                 metadata_lines=[],
-                                thumbnail_url=cover or artist.thumbnail_url,
+                                thumbnail_url=cover or resolved_artist.thumbnail_url,
                                 artist_name=artist_name,
                                 musicbrainz_id=rel_copy.get("id"),
                                 raw_data=rel_copy,
                             )
                         )
 
-                for rel in self.metadata_service.get_release_groups_for_artist(
-                    artist.musicbrainz_id, "single", fallback_ids=fallback_ids
-                ):
+                for rel in raw_singles:
                     rel_copy = dict(rel)
                     rel_copy["_requested_type"] = "single"
                     rel_copy["_media_format"] = "mp3"
@@ -698,7 +794,7 @@ class MusicDownloaderQtApp(QMainWindow):
                             subtitle=f"{artist_name} - {rel_copy.get('first-release-date') or ''}".strip(" -"),
                             description="Single",
                             metadata_lines=[],
-                            thumbnail_url=cover or artist.thumbnail_url,
+                            thumbnail_url=cover or resolved_artist.thumbnail_url,
                             artist_name=artist_name,
                             musicbrainz_id=rel_copy.get("id"),
                             raw_data={
@@ -712,22 +808,171 @@ class MusicDownloaderQtApp(QMainWindow):
                         )
                     )
 
-            for yt_track in list(artist.raw_data.get("_youtube_tracks") or []):
+            for yt_track in list(resolved_artist.raw_data.get("_youtube_tracks") or []):
                 single_results.append(self._build_youtube_song_result(yt_track, artist_name))
 
-            self.event_queue.put(("artist_catalog_ready", (artist, album_results, single_results)))
+            new_albums, new_singles = self.artist_cache.save_catalog(resolved_artist, album_results, single_results)
+            self.event_queue.put((
+                "artist_catalog_ready",
+                (resolved_artist, album_results, single_results, had_cache, new_albums, new_singles),
+            ))
         except Exception as exc:
             self.logger.exception("Failed loading artist catalog for %s: %s", artist.title, exc)
-            self.event_queue.put(("artist_catalog_error", (artist, str(exc))))
+            self.event_queue.put(("artist_catalog_error", (artist, had_cache, str(exc))))
 
     def close_artist_detail(self) -> None:
         self.artist_detail_artist = None
+        self.artist_detail_albums = []
+        self.artist_detail_singles = []
         self.artist_detail_results = []
+        self.album_detail_album = None
+        self.album_detail_tracks = []
         self.selected_ids.clear()
-        self.music_page.set_results(self.search_results, self.selected_ids, self.last_music_mode)
+        if self.search_results:
+            self.music_page.set_results(self.search_results, self.selected_ids, self.last_music_mode)
+        else:
+            self.music_page.show_empty("Discover music", "Use the search bar above to find artists, albums, or songs.")
 
     def download_all_for_artist(self, artist: SearchResult) -> None:
         self._start_music_review_preparation([artist], scan_suspicious=True)
+
+    # ── Spotify-style Album Detail View ─────────────────────────────────
+
+    def _album_back_label(self) -> str:
+        if self.artist_detail_artist is not None:
+            return f"Back to {self.artist_detail_artist.title}"
+        return "Back to results"
+
+    def _format_total_duration(self, tracks: list[SearchResult]) -> str:
+        total_ms = sum(int(t.raw_data.get("_length_ms") or 0) for t in tracks)
+        if total_ms <= 0:
+            return ""
+        total_sec = total_ms // 1000
+        hours, rem = divmod(total_sec, 3600)
+        minutes = rem // 60
+        if hours > 0:
+            return f"{hours} hr {minutes} min"
+        return f"{minutes} min"
+
+    def open_album_detail(self, album: SearchResult) -> None:
+        self.show_screen("music")
+        self.album_detail_album = album
+        self.album_detail_tracks = []
+        self.selected_ids.clear()
+        self.music_page.selection_bar.update_count(0)
+        back_label = self._album_back_label()
+
+        cached_tracks = self.artist_cache.get_cached_album_tracks(
+            album.artist_name or "",
+            album.musicbrainz_id or "",
+        )
+        if cached_tracks:
+            self.album_detail_tracks = list(cached_tracks)
+            self.music_page.show_album_detail(
+                album,
+                self.album_detail_tracks,
+                self.selected_ids,
+                back_label=back_label,
+                total_duration=self._format_total_duration(self.album_detail_tracks),
+            )
+            return
+
+        self.music_page.show_album_loading(album, back_label=back_label)
+        self._begin_loading()
+        threading.Thread(target=self._load_album_tracks_worker, args=(album,), daemon=True).start()
+
+    def _load_album_tracks_worker(self, album: SearchResult) -> None:
+        try:
+            raw_tracks = (
+                self.metadata_service.get_tracks_from_release_group(album.musicbrainz_id)
+                if album.musicbrainz_id
+                else []
+            )
+            artist_name = album.artist_name or "Unknown Artist"
+            release_date = str(album.raw_data.get("first-release-date") or "")
+            cover_url = album.thumbnail_url or album.raw_data.get("_cover_url")
+            total_tracks = len(raw_tracks)
+
+            track_results: list[SearchResult] = []
+            for idx, tr in enumerate(raw_tracks, start=1):
+                position = int(tr.get("position") or idx)
+                raw_title = str(tr.get("title") or f"Track {position}")
+                clean_title = clean_track_title(raw_title, artist_name)
+                length_ms = tr.get("length_ms")
+                duration_text = format_length(length_ms)
+                rec_id = tr.get("recording_id") or f"{album.musicbrainz_id or album.id}:track:{position}"
+                track_results.append(
+                    SearchResult(
+                        id=uuid4().hex,
+                        result_type="Song",
+                        title=clean_title,
+                        subtitle=f"{artist_name} - {duration_text}",
+                        description=f"Track {position} of {total_tracks}",
+                        metadata_lines=[],
+                        thumbnail_url=cover_url,
+                        artist_name=artist_name,
+                        musicbrainz_id=str(rec_id),
+                        raw_data={
+                            "id": str(rec_id),
+                            "title": clean_title,
+                            "_clean_title": clean_title,
+                            "_media_format": "mp3",
+                            "_cover_url": cover_url,
+                            "_album_folder": album.title,
+                            "_track_number": position,
+                            "_total_tracks": total_tracks,
+                            "_length_ms": int(length_ms) if isinstance(length_ms, (int, float)) else 0,
+                            "releases": [
+                                {
+                                    "id": album.musicbrainz_id,
+                                    "title": album.title,
+                                    "date": release_date,
+                                    "release-group": {"id": album.musicbrainz_id},
+                                }
+                            ],
+                        },
+                    )
+                )
+
+            if track_results and album.musicbrainz_id:
+                self.artist_cache.save_album_tracks(artist_name, album.musicbrainz_id, track_results)
+
+            self.event_queue.put(("album_tracks_ready", (album, track_results)))
+        except Exception as exc:
+            self.logger.exception("Failed loading album tracks for %s: %s", album.title, exc)
+            self.event_queue.put(("album_tracks_error", (album, str(exc))))
+
+    def close_album_detail(self) -> None:
+        self.album_detail_album = None
+        self.album_detail_tracks = []
+        self.selected_ids.clear()
+        if self.artist_detail_artist is not None:
+            self.music_page.show_artist_detail(
+                self.artist_detail_artist,
+                self.artist_detail_albums,
+                self.artist_detail_singles,
+                self.selected_ids,
+            )
+        elif self.search_results:
+            self.music_page.set_results(self.search_results, self.selected_ids, self.last_music_mode)
+        else:
+            self.music_page.show_empty("Discover music", "Use the search bar above to find artists, albums, or songs.")
+
+    def toggle_select_all_album_tracks(self) -> None:
+        if not self.album_detail_tracks:
+            return
+        all_ids = {t.id for t in self.album_detail_tracks}
+        if all_ids.issubset(self.selected_ids):
+            self.selected_ids.difference_update(all_ids)
+        else:
+            self.selected_ids.update(all_ids)
+        self.music_page.update_selection(self.selected_ids, busy=self._review_busy)
+
+    def download_all_for_album(self, album: SearchResult) -> None:
+        if self.album_detail_tracks:
+            self._start_music_review_preparation(list(self.album_detail_tracks), scan_suspicious=False)
+        else:
+            self._start_music_review_preparation([album], scan_suspicious=False)
 
     # ── In-place Selection ──────────────────────────────────────────────
 
@@ -889,21 +1134,31 @@ class MusicDownloaderQtApp(QMainWindow):
         return filtered
 
     def _set_music_review_busy(self, busy: bool) -> None:
+        if busy == self._review_busy:
+            return
         self._review_busy = busy
         self.header.set_searching(busy)
+        self.music_page.set_loading(busy)
         self.music_page.update_selection(self.selected_ids, busy=busy)
         if busy:
+            self._begin_loading()
             QApplication.setOverrideCursor(Qt.WaitCursor)
         else:
+            self._end_loading()
             QApplication.restoreOverrideCursor()
 
     def add_selected_results_to_queue(self) -> None:
-        active_pool = self.artist_detail_results if self.artist_detail_artist is not None else self.search_results
+        if self.album_detail_album is not None:
+            active_pool = self.album_detail_tracks
+        elif self.artist_detail_artist is not None:
+            active_pool = self.artist_detail_results
+        else:
+            active_pool = self.search_results
         selected = [r for r in active_pool if r.id in self.selected_ids]
         if not selected:
             self.toast.show_message("Select at least one result first.", kind="warning")
             return
-        self._start_music_review_preparation(selected, scan_suspicious=True)
+        self._start_music_review_preparation(selected, scan_suspicious=self.album_detail_album is None)
 
     def _start_music_review_preparation(self, selected: list[SearchResult], scan_suspicious: bool = True) -> None:
         self._set_music_review_busy(True)
@@ -965,6 +1220,9 @@ class MusicDownloaderQtApp(QMainWindow):
         if not reviewed:
             return
         self.download_service.add_results(reviewed)
+        for res in reviewed:
+            self._remember_artist_from_result(res)
+        self._refresh_saved_artists_views()
         self.selected_ids.clear()
         self.music_page.update_selection(self.selected_ids)
         self.toast.show_message(f"Added {len(reviewed)} item(s) to downloads.", kind="success")
@@ -1035,16 +1293,49 @@ class MusicDownloaderQtApp(QMainWindow):
         self.downloads_page.update_snapshot(snapshot)
         self.home_page.update_activity(snapshot)
 
-        # Record newly completed items into persistent history
+        # Record newly completed items into persistent history & remembered artists
         newly_completed = False
         for item in snapshot.items:
             if item.status == "completed" and item.id not in self._recorded_completed_ids:
                 self._recorded_completed_ids.add(item.id)
                 self.history_service.record_completed_item(item)
+                self._remember_artist_from_result(item.source)
                 newly_completed = True
                 self.toast.show_message(f"Finished: {item.source.title}", kind="success")
         if newly_completed:
             self._refresh_history_views()
+
+    def _remember_artist_from_result(self, result: SearchResult) -> None:
+        if result.result_type == "Video":
+            return
+        if result.result_type == "Artist":
+            self.artist_cache.remember_downloaded_artist(
+                result.title,
+                artist_result=result,
+                thumbnail_url=result.thumbnail_url,
+                musicbrainz_id=result.musicbrainz_id,
+            )
+            return
+        artist_name = (result.artist_name or "").strip()
+        if not artist_name:
+            return
+        artist_obj = (
+            self.artist_detail_artist
+            if self.artist_detail_artist is not None
+            and self.artist_detail_artist.title.strip().casefold() == artist_name.casefold()
+            else None
+        )
+        self.artist_cache.remember_downloaded_artist(
+            artist_name,
+            artist_result=artist_obj,
+            thumbnail_url=(artist_obj.thumbnail_url if artist_obj else result.thumbnail_url),
+            musicbrainz_id=(artist_obj.musicbrainz_id if artist_obj else None),
+        )
+
+    def _refresh_saved_artists_views(self) -> None:
+        saved_artists = self.artist_cache.get_remembered_artists()
+        self.home_page.update_saved_artists(saved_artists)
+        self.music_page.set_saved_artists(saved_artists)
 
     def _refresh_history_views(self) -> None:
         entries = self.history_service.load_history()
@@ -1052,6 +1343,7 @@ class MusicDownloaderQtApp(QMainWindow):
         self.history_page.set_entries(entries)
         self.home_page.update_recent_downloads(entries)
         self.home_page.update_recent_searches(searches)
+        self._refresh_saved_artists_views()
 
     def _remove_history_entry(self, entry_id: str) -> None:
         entries = self.history_service.remove_entry(entry_id)
@@ -1098,21 +1390,25 @@ class MusicDownloaderQtApp(QMainWindow):
 
             if event_type == "search_results":
                 self.header.set_searching(False)
+                self._end_loading()
                 mode, results = payload if isinstance(payload, tuple) else ("artist", [])
                 self.search_results = results if isinstance(results, list) else []
                 self.selected_ids.clear()
                 self.music_page.set_results(self.search_results, self.selected_ids, mode)
             elif event_type == "search_error":
                 self.header.set_searching(False)
+                self._end_loading()
                 self.music_page.show_empty("Search failed", str(payload), show_retry=True)
                 self.toast.show_message("Music search failed.", kind="error")
             elif event_type == "video_results":
                 self.header.set_searching(False)
+                self._end_loading()
                 self.video_results = payload if isinstance(payload, list) else []
                 self.selected_video_ids.clear()
                 self.videos_page.set_results(self.video_results, self.selected_video_ids)
             elif event_type == "video_error":
                 self.header.set_searching(False)
+                self._end_loading()
                 self.videos_page.show_empty("Video search failed", str(payload), show_retry=True)
                 self.toast.show_message("Video search failed.", kind="error")
             elif event_type == "music_review_ready":
@@ -1121,16 +1417,75 @@ class MusicDownloaderQtApp(QMainWindow):
                 self._set_music_review_busy(False)
                 QMessageBox.warning(self, "Could not prepare list", str(payload))
             elif event_type == "artist_catalog_ready":
-                artist, albums, singles = payload  # type: ignore[misc]
+                self._end_loading()
+                artist, albums, singles, had_cache, new_albums, new_singles = payload  # type: ignore[misc]
                 if self.artist_detail_artist and self.artist_detail_artist.id == artist.id:
-                    self.artist_detail_results = list(albums) + list(singles)
-                    self.selected_ids.clear()
-                    self.music_page.show_artist_detail(artist, albums, singles, self.selected_ids)
+                    self.artist_detail_artist = artist
+                    if self.album_detail_album is not None:
+                        # User already clicked into an album while checking updates; just update cached arrays
+                        self.artist_detail_albums = list(albums)
+                        self.artist_detail_singles = list(singles)
+                        self.artist_detail_results = list(albums) + list(singles)
+                    elif had_cache and new_albums == 0 and new_singles == 0:
+                        self.music_page.set_loading(
+                            False,
+                            f"{artist.title} — {len(self.artist_detail_albums)} album(s), "
+                            f"{len(self.artist_detail_singles)} single(s) (up to date)",
+                        )
+                    else:
+                        self.artist_detail_albums = list(albums)
+                        self.artist_detail_singles = list(singles)
+                        self.artist_detail_results = list(albums) + list(singles)
+                        self.selected_ids.clear()
+                        self.music_page.show_artist_detail(
+                            artist,
+                            self.artist_detail_albums,
+                            self.artist_detail_singles,
+                            self.selected_ids,
+                        )
+                        if had_cache and (new_albums > 0 or new_singles > 0):
+                            total_new = new_albums + new_singles
+                            self.toast.show_message(
+                                f"Found {total_new} new release{'s' if total_new != 1 else ''} for {artist.title}!",
+                                kind="success",
+                            )
             elif event_type == "artist_catalog_error":
-                artist, err_msg = payload  # type: ignore[misc]
+                self._end_loading()
+                artist, had_cache, err_msg = payload  # type: ignore[misc]
                 if self.artist_detail_artist and self.artist_detail_artist.id == artist.id:
-                    self.toast.show_message(f"Could not load catalog for {artist.title}.", kind="error")
-                    self.music_page.show_artist_detail(artist, [], [], self.selected_ids)
+                    if had_cache:
+                        self.music_page.set_loading(
+                            False,
+                            f"{artist.title} — {len(self.artist_detail_albums)} album(s), "
+                            f"{len(self.artist_detail_singles)} single(s) (cached)",
+                        )
+                    else:
+                        self.toast.show_message(f"Could not load catalog for {artist.title}.", kind="error")
+                        self.music_page.show_artist_detail(artist, [], [], self.selected_ids)
+            elif event_type == "album_tracks_ready":
+                self._end_loading()
+                album, tracks = payload  # type: ignore[misc]
+                if self.album_detail_album and self.album_detail_album.id == album.id:
+                    self.album_detail_tracks = list(tracks)
+                    self.selected_ids.clear()
+                    self.music_page.show_album_detail(
+                        album,
+                        self.album_detail_tracks,
+                        self.selected_ids,
+                        back_label=self._album_back_label(),
+                        total_duration=self._format_total_duration(self.album_detail_tracks),
+                    )
+            elif event_type == "album_tracks_error":
+                self._end_loading()
+                album, err_msg = payload  # type: ignore[misc]
+                if self.album_detail_album and self.album_detail_album.id == album.id:
+                    self.toast.show_message(f"Could not load tracks for {album.title}.", kind="error")
+                    self.music_page.show_album_detail(
+                        album,
+                        [],
+                        self.selected_ids,
+                        back_label=self._album_back_label(),
+                    )
             elif event_type == "track_not_found":
                 artist_name, track_title, suggested_query, wait_event = payload  # type: ignore[misc]
                 dialog = TrackNotFoundDialog(artist_name, track_title, suggested_query, self)

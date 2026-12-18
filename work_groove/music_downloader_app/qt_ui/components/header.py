@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget
 
 from music_downloader_app.qt_ui.icons import get_icon, get_pixmap
 from music_downloader_app.qt_ui.theme import get_palette
@@ -124,6 +124,15 @@ class TopHeader(QFrame):
 
         outer.addLayout(pill_row)
 
+        # Sleek global loading progress bar (visible whenever any background load is active)
+        self.loading_bar = QProgressBar()
+        self.loading_bar.setObjectName("LoadingProgressBar")
+        self.loading_bar.setRange(0, 0)
+        self.loading_bar.setTextVisible(False)
+        self.loading_bar.setFixedHeight(4)
+        self.loading_bar.setVisible(False)
+        outer.addWidget(self.loading_bar)
+
         self.apply_theme(theme_name)
         self.set_mode("artist", emit_signal=False)
 
@@ -176,6 +185,11 @@ class TopHeader(QFrame):
     def set_searching(self, busy: bool) -> None:
         self.search_btn.setEnabled(not busy)
         self.search_btn.setText("Searching..." if busy else "Search")
+        self.loading_bar.setVisible(busy)
+
+    def set_loading(self, active: bool) -> None:
+        """Show or hide the header indeterminate progress bar for any loading activity."""
+        self.loading_bar.setVisible(active)
 
     def clear_active_inputs(self) -> None:
         if self._mode == "video":

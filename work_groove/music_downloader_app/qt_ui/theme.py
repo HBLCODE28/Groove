@@ -487,6 +487,19 @@ QProgressBar::chunk {{
     border-radius: 4px;
 }}
 
+QProgressBar#LoadingProgressBar {{
+    background-color: {p.hover_bg};
+    border: none;
+    border-radius: 2px;
+    min-height: 4px;
+    max-height: 4px;
+}}
+
+QProgressBar#LoadingProgressBar::chunk {{
+    background-color: {p.accent};
+    border-radius: 2px;
+}}
+
 /* Scroll areas & lists */
 QScrollArea {{
     border: none;

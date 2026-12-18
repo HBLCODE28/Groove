@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
 )
 
 from music_downloader_app.config import APP_NAME
-from music_downloader_app.models import HistoryEntry, QueueSnapshot, RecentSearch
+from music_downloader_app.models import HistoryEntry, QueueSnapshot, RecentSearch, SearchResult
+from music_downloader_app.qt_ui.components.cards import ArtistCard
+from music_downloader_app.qt_ui.components.flow_grid import ResponsiveGrid
 from music_downloader_app.qt_ui.components.spinning_record import SpinningRecordWidget
 from music_downloader_app.qt_ui.icons import get_icon
 from music_downloader_app.qt_ui.theme import get_palette
@@ -44,6 +46,7 @@ class HomePage(QWidget):
     open_history = Signal()
     replay_search = Signal(object)  # RecentSearch
     open_path = Signal(str)
+    artist_opened = Signal(object)  # SearchResult
 
     def __init__(self, theme_name: str = "dark", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -148,6 +151,27 @@ class HomePage(QWidget):
         act_layout.addWidget(self.activity_summary)
         act_layout.addWidget(self.activity_progress)
         self.body.addWidget(self.activity_card)
+
+        # Your Artists (remembered downloaded artists with cached catalogs)
+        self.saved_artists_section = QWidget()
+        self.saved_artists_section.setObjectName("TransparentWidget")
+        sa_layout = QVBoxLayout(self.saved_artists_section)
+        sa_layout.setContentsMargins(0, 0, 0, 0)
+        sa_layout.setSpacing(10)
+        sa_header = QHBoxLayout()
+        sa_title = QLabel("Your artists")
+        sa_title.setObjectName("SectionTitle")
+        sa_hint = QLabel("Cached for instant access — checks for new releases automatically")
+        sa_hint.setObjectName("SmallMuted")
+        sa_header.addWidget(sa_title)
+        sa_header.addSpacing(8)
+        sa_header.addWidget(sa_hint, 1)
+        sa_layout.addLayout(sa_header)
+        self.saved_artists_grid_wrap = QVBoxLayout()
+        self.saved_artists_grid_wrap.setContentsMargins(0, 0, 0, 0)
+        sa_layout.addLayout(self.saved_artists_grid_wrap)
+        self.saved_artists_section.setVisible(False)
+        self.body.addWidget(self.saved_artists_section)
 
         # Recent searches section
         self.recent_searches_section = QWidget()
@@ -258,6 +282,22 @@ class HomePage(QWidget):
         else:
             self.record.stop()
 
+    def update_saved_artists(self, artists: list[SearchResult]) -> None:
+        _clear_layout(self.saved_artists_grid_wrap)
+        visible = bool(artists)
+        self.saved_artists_section.setVisible(visible)
+        if artists:
+            grid = ResponsiveGrid(min_card_width=196, spacing=14)
+            cards: list[QWidget] = []
+            for art in artists[:8]:
+                card = ArtistCard(art, selected=False, theme_name=self._theme_name)
+                card.select_btn.setVisible(False)
+                card.opened.connect(self.artist_opened.emit)
+                cards.append(card)
+            grid.set_cards(cards)
+            self.saved_artists_grid_wrap.addWidget(grid)
+        self._update_empty_visibility()
+
     def update_recent_searches(self, searches: list[RecentSearch]) -> None:
         _clear_layout(self.recent_searches_row)
         visible = bool(searches)
@@ -331,7 +371,11 @@ class HomePage(QWidget):
             self.activity_progress.setValue(max(0, min(100, int(current.progress or 0))))
 
     def _update_empty_visibility(self) -> None:
-        has_content = self.recent_searches_section.isVisible() or self.recent_downloads_section.isVisible()
+        has_content = (
+            self.saved_artists_section.isVisible()
+            or self.recent_searches_section.isVisible()
+            or self.recent_downloads_section.isVisible()
+        )
         self.empty_card.setVisible(not has_content)
 
     def apply_theme(self, theme_name: str) -> None:
