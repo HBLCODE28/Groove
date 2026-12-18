@@ -501,7 +501,7 @@ QPushButton#SubtitlesButton:hover {{
 
 QPushButton#SubtitlesButton:disabled {{
     background-color: rgba(148, 163, 184, 24);
-    color: {p.text_muted};
+    color: {p.text_secondary};
     border-color: rgba(148, 163, 184, 60);
 }}
 
