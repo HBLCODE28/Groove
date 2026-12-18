@@ -473,6 +473,16 @@ QLabel#OwnedPill {{
     font-weight: 700;
 }}
 
+QLabel#MissingPill {{
+    background-color: rgba(245, 158, 11, 42);
+    color: #FBBF24;
+    border: 1px solid rgba(245, 158, 11, 120);
+    border-radius: 7px;
+    padding: 2px 8px;
+    font-size: 8pt;
+    font-weight: 700;
+}}
+
 QLabel#DurationOverlay {{
     background-color: {p.overlay_bg};
     color: #F5F5F5;

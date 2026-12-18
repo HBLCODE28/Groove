@@ -999,6 +999,29 @@ class MusicDownloaderQtApp(QMainWindow):
             owned, count = lib.album_status(alb.title)
             alb.raw_data["_owned"] = owned
             alb.raw_data["_owned_count"] = count
+
+            cached_tracks = (
+                self.artist_cache.get_cached_album_tracks(artist_name, alb.musicbrainz_id or "")
+                if alb.musicbrainz_id
+                else None
+            )
+            if cached_tracks:
+                owned_tracks = sum(1 for t in cached_tracks if lib.has_track(t.title))
+                total_tracks = len(cached_tracks)
+                missing_tracks = max(0, total_tracks - owned_tracks)
+                alb.raw_data["_owned"] = owned_tracks > 0 or owned
+                alb.raw_data["_owned_count"] = max(owned_tracks, count)
+                alb.raw_data["_total_tracks"] = total_tracks
+                alb.raw_data["_missing_count"] = missing_tracks
+            else:
+                known_total = int(alb.raw_data.get("_track_count") or 0)
+                if known_total > 0 and owned:
+                    alb.raw_data["_total_tracks"] = known_total
+                    alb.raw_data["_missing_count"] = max(0, known_total - count)
+                else:
+                    alb.raw_data.pop("_total_tracks", None)
+                    alb.raw_data.pop("_missing_count", None)
+
         for sng in singles:
             sng.raw_data["_owned"] = lib.has_track(sng.title)
 
@@ -1049,7 +1072,9 @@ class MusicDownloaderQtApp(QMainWindow):
 
     def download_all_for_album(self, album: SearchResult) -> None:
         if self.album_detail_tracks:
-            self._start_music_review_preparation(list(self.album_detail_tracks), scan_suspicious=False)
+            missing = [t for t in self.album_detail_tracks if not t.raw_data.get("_owned")]
+            targets = missing if missing else list(self.album_detail_tracks)
+            self._start_music_review_preparation(targets, scan_suspicious=False)
         else:
             self._start_music_review_preparation([album], scan_suspicious=False)
 

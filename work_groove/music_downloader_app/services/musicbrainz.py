@@ -392,6 +392,7 @@ class MusicMetadataService:
                     "primary-type": self._classify_itunes_collection_type(title, int(item.get("trackCount") or 0)),
                     "_artist_name": item_artist,
                     "_cover_url": cover,
+                    "_track_count": int(item.get("trackCount") or 0),
                     "_source": "itunes",
                 }
             )
@@ -567,6 +568,7 @@ class MusicMetadataService:
                         }
                     ],
                     "_cover_url": cover,
+                    "_track_count": int(item.get("trackCount") or 0),
                     "_source": "itunes",
                 }
             )
@@ -699,6 +701,7 @@ class MusicMetadataService:
                     "primary-type": "EP" if mapped == "ep" else mapped.title(),
                     "secondary-types": [],
                     "_cover_url": cover if isinstance(cover, str) and cover else None,
+                    "_track_count": int(item.get("nb_tracks") or 0),
                     "_source": "deezer",
                 }
             )
@@ -756,6 +759,7 @@ class MusicMetadataService:
                     "primary-type": primary_type,
                     "secondary-types": [],
                     "_cover_url": cover,
+                    "_track_count": int(item.get("trackCount") or 0),
                     "_source": "itunes",
                 }
             )

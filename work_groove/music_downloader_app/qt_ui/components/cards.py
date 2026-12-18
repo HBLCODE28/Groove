@@ -367,9 +367,19 @@ class AlbumCard(_SelectableCardBase):
 
         if result.raw_data.get("_owned"):
             owned_count = int(result.raw_data.get("_owned_count") or 0)
-            badge_text = f"In library ({owned_count})" if owned_count > 0 else "In library"
-            owned_pill = QLabel(badge_text)
-            owned_pill.setObjectName("OwnedPill")
+            total_tracks = int(result.raw_data.get("_total_tracks") or 0)
+            missing_count = result.raw_data.get("_missing_count")
+            if total_tracks > 0 and isinstance(missing_count, int):
+                if missing_count == 0:
+                    owned_pill = QLabel("Full album in library")
+                    owned_pill.setObjectName("OwnedPill")
+                else:
+                    owned_pill = QLabel(f"{missing_count} missing")
+                    owned_pill.setObjectName("MissingPill")
+            else:
+                badge_text = f"In library ({owned_count})" if owned_count > 0 else "In library"
+                owned_pill = QLabel(badge_text)
+                owned_pill.setObjectName("OwnedPill")
             owned_pill.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
             layout.addWidget(owned_pill, 0, Qt.AlignLeft)
 

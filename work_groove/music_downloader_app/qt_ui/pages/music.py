@@ -433,9 +433,13 @@ class MusicPage(QWidget):
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(False)
         self.status_label.setText("")
+        owned_count = sum(1 for t in tracks if t.raw_data.get("_owned"))
+        missing_count = max(0, len(tracks) - owned_count)
         self._add_album_header(
             album,
             track_count=len(tracks),
+            owned_count=owned_count,
+            missing_count=missing_count,
             total_duration=total_duration,
             back_label=back_label,
             allow_actions=bool(tracks),
@@ -494,6 +498,8 @@ class MusicPage(QWidget):
         album: SearchResult,
         *,
         track_count: int | None,
+        owned_count: int = 0,
+        missing_count: int = 0,
         total_duration: str,
         back_label: str,
         allow_actions: bool,
@@ -549,14 +555,39 @@ class MusicPage(QWidget):
         meta_lbl.setObjectName("Muted")
         col.addWidget(meta_lbl)
 
+        if track_count is not None and track_count > 0:
+            if missing_count == 0:
+                status_pill = QLabel("Full album in library")
+                status_pill.setObjectName("OwnedPill")
+            elif owned_count > 0:
+                status_pill = QLabel(
+                    f"{missing_count} song{'s' if missing_count != 1 else ''} not in library ({owned_count}/{track_count} owned)"
+                )
+                status_pill.setObjectName("MissingPill")
+            else:
+                status_pill = QLabel(f"{missing_count} song{'s' if missing_count != 1 else ''} not in library")
+                status_pill.setObjectName("MissingPill")
+            status_pill.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+            col.addWidget(status_pill)
+
         col.addSpacing(6)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
 
-        dl_all_btn = QPushButton("Download all")
+        if track_count is not None and track_count > 0 and missing_count == 0:
+            dl_label = "Full album in library"
+            dl_enabled = False
+        elif track_count is not None and owned_count > 0 and missing_count > 0:
+            dl_label = f"Download missing ({missing_count})"
+            dl_enabled = allow_actions
+        else:
+            dl_label = "Download all"
+            dl_enabled = allow_actions
+
+        dl_all_btn = QPushButton(dl_label)
         dl_all_btn.setObjectName("PrimaryButton")
         dl_all_btn.setCursor(Qt.PointingHandCursor)
-        dl_all_btn.setEnabled(allow_actions)
+        dl_all_btn.setEnabled(dl_enabled)
         dl_all_btn.setIcon(get_icon("download", color="#FFFFFF", size=16))
         dl_all_btn.setIconSize(QSize(16, 16))
         dl_all_btn.clicked.connect(lambda: self.download_all_album.emit(album))
