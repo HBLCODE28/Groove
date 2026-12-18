@@ -139,9 +139,25 @@ class DownloadService:
         allowed_set = {str(value) for value in allowed}
         return any(key in allowed_set for key in keys if key)
 
+    def _result_dedup_key(self, result: SearchResult) -> tuple[str, str, str]:
+        return (
+            str(result.result_type or ""),
+            _normalized(result.artist_name or ""),
+            self._track_key(result.title or ""),
+        )
+
     def add_results(self, results: list[SearchResult]) -> None:
-        """Enqueue selected search results."""
+        """Enqueue selected search results, skipping duplicates already active/queued."""
+        active_keys = {
+            self._result_dedup_key(existing.source)
+            for existing in self.items
+            if existing.status in {"queued", "waiting", "downloading", "paused"}
+        }
         for result in results:
+            key = self._result_dedup_key(result)
+            if key[2] and key in active_keys:
+                continue
+            active_keys.add(key)
             item = DownloadQueueItem(
                 source=result,
                 destination_folder=self.settings.download_folder,
@@ -539,6 +555,14 @@ class DownloadService:
             self._emit_snapshot()
             return
 
+        existing = self._find_existing_artist_track(artist_name, title, self._media_format_for_item(item))
+        if existing is not None:
+            item.detail_message = f"Already downloaded: {title}"
+            if existing not in item.output_paths:
+                item.output_paths.append(existing)
+            self._emit_snapshot()
+            return
+
         output_path = self._download_media_with_fallback(
             item,
             artist_name=artist_name,
@@ -588,7 +612,11 @@ class DownloadService:
     ) -> set[str]:
         album_title = album.get("title", item.source.title)
         self._check_canceled(item)
-        tracks = self.metadata_service.get_tracks_from_release_group(album["id"])
+        tracks = self.metadata_service.get_tracks_for_album(
+            album.get("id"),
+            album_title=album_title,
+            artist_name=artist_name,
+        )
         self._check_canceled(item)
         if not tracks:
             item.detail_message = f"Skipped empty release: {album_title}"
@@ -637,6 +665,19 @@ class DownloadService:
 
             if track_key in seen_tracks:
                 item.detail_message = f"Skipped duplicate: {track_title}"
+                self._emit_snapshot()
+                continue
+
+            existing = self._find_existing_artist_track(artist_name, track_title, self._media_format_for_item(item))
+            if existing is not None:
+                item.detail_message = f"Already downloaded: {track_title}"
+                if existing not in item.output_paths:
+                    item.output_paths.append(existing)
+                downloaded_keys.add(track_key)
+                seen_tracks.add(track_key)
+                if release_total is None:
+                    item.completed_steps = index
+                    item.progress = (index / len(tracks)) * 100
                 self._emit_snapshot()
                 continue
 
@@ -828,6 +869,17 @@ class DownloadService:
             self._emit_snapshot()
             return
 
+        existing = self._find_existing_artist_track(artist_name, title, self._media_format_for_item(item))
+        if existing is not None:
+            item.detail_message = f"Already downloaded: {title}"
+            if existing not in item.output_paths:
+                item.output_paths.append(existing)
+            item.completed_steps = 1
+            item.total_steps = 1
+            item.progress = 100.0
+            self._emit_snapshot()
+            return
+
         release_title = None
         release_date = None
         release_group_id = None
@@ -889,6 +941,13 @@ class DownloadService:
         cancel_event: threading.Event,
     ) -> None:
         title = clean_track_title(str(track.get("title") or "Unknown track"), artist_name)
+        existing = self._find_existing_artist_track(artist_name, title, self._media_format_for_item(item))
+        if existing is not None:
+            item.detail_message = f"Already downloaded: {title}"
+            if existing not in item.output_paths:
+                item.output_paths.append(existing)
+            self._emit_snapshot()
+            return
         channel = str(track.get("channel") or artist_name)
         target = track.get("url") or track.get("webpage_url") or self._track_search_query(artist_name, title)
         folder = self.settings.download_folder / safe_name(artist_name) / "Singles"
@@ -933,6 +992,13 @@ class DownloadService:
         cancel_event: threading.Event,
     ) -> None:
         title = clean_track_title(str(cover.get("title") or "Unknown cover"), artist_name)
+        existing = self._find_existing_artist_track(artist_name, title, self._media_format_for_item(item))
+        if existing is not None:
+            item.detail_message = f"Already downloaded: {title}"
+            if existing not in item.output_paths:
+                item.output_paths.append(existing)
+            self._emit_snapshot()
+            return
         channel = str(cover.get("channel") or "trusted channel")
         target = cover.get("url") or cover.get("webpage_url") or f"{artist_name} {title} cover"
         folder = self.settings.download_folder / safe_name(artist_name) / "Covers"
@@ -1082,6 +1148,32 @@ class DownloadService:
             release_status=track.get("release_status"),
             barcode=track.get("barcode"),
         )
+
+    def _find_existing_artist_track(self, artist_name: str, track_title: str, media_format: str) -> Path | None:
+        """Return an existing downloaded file for this artist + track title if already on disk."""
+        target_key = self._track_key(track_title)
+        if not target_key:
+            return None
+        artist_dir = self.settings.download_folder / safe_name(artist_name)
+        if not artist_dir.exists():
+            return None
+        suffix = ".mp4" if media_format == "mp4" else ".mp3"
+        try:
+            for path in artist_dir.rglob(f"*{suffix}"):
+                if not path.is_file():
+                    continue
+                try:
+                    if path.stat().st_size <= 0:
+                        continue
+                except OSError:
+                    continue
+                # Strip trailing " (2)" style numbering when comparing
+                stem_clean = re.sub(r"\s*\(\d+\)\s*$", "", path.stem).strip()
+                if self._track_key(clean_track_title(stem_clean, artist_name)) == target_key:
+                    return path
+        except OSError:
+            return None
+        return None
 
     def _unique_output_no_ext(self, folder: Path, title: str, media_format: str) -> Path:
         folder.mkdir(parents=True, exist_ok=True)
