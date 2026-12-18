@@ -7,7 +7,7 @@ from music_downloader_app.qt_ui.theme import get_palette
 
 
 class ToastNotification(QFrame):
-    """Non-blocking toast overlay anchored to the bottom-right of the main window."""
+    """Non-blocking toast overlay anchored to the bottom-left of the main window."""
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
@@ -52,9 +52,9 @@ class ToastNotification(QFrame):
         parent = self.parentWidget()
         if parent is None:
             return
-        margin_right = 24
+        margin_left = 24
         margin_bottom = 92
-        x = max(16, parent.width() - self.width() - margin_right)
+        x = margin_left
         y = max(16, parent.height() - self.height() - margin_bottom)
         self.move(x, y)
 
