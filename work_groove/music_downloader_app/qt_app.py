@@ -1779,6 +1779,7 @@ class MusicDownloaderQtApp(QMainWindow):
                 self.toast.show_message(f"Finished: {item.source.title}", kind="success")
         if newly_completed:
             self._refresh_history_views()
+            self._refresh_active_music_ownership_view()
 
     def _remember_artist_from_result(self, result: SearchResult) -> None:
         if result.result_type == "Video":

@@ -59,15 +59,34 @@ class ArtistLocalLibrary:
     track_paths: dict[str, list[Path]] = field(default_factory=dict)
     all_audio_paths: list[Path] = field(default_factory=list)
 
-    def has_track(self, title: str) -> bool:
-        key = _norm_key(title)
-        return bool(key and key in self.track_keys)
-
-    def get_track_paths(self, title: str) -> list[Path]:
+    def _matched_track_keys(self, title: str) -> list[str]:
         key = _norm_key(title)
         if not key:
             return []
-        return list(self.track_paths.get(key, ()))
+        if key in self.track_keys:
+            return [key]
+        # Also match filenames truncated by safe_name (60-char limit)
+        matches: list[str] = []
+        for local_key in self.track_keys:
+            if min(len(local_key), len(key)) >= 12 and (
+                local_key.startswith(key) or key.startswith(local_key)
+            ):
+                matches.append(local_key)
+        return matches
+
+    def has_track(self, title: str) -> bool:
+        return bool(self._matched_track_keys(title))
+
+    def get_track_paths(self, title: str) -> list[Path]:
+        paths: list[Path] = []
+        seen: set[str] = set()
+        for matched_key in self._matched_track_keys(title):
+            for path in self.track_paths.get(matched_key, ()):
+                norm = str(path).casefold()
+                if norm not in seen:
+                    seen.add(norm)
+                    paths.append(path)
+        return paths
 
     def missing_subtitle_paths_for_track(self, title: str) -> list[Path]:
         return [path for path in self.get_track_paths(title) if not has_subtitles_for_audio(path)]
