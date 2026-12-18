@@ -252,7 +252,6 @@ class MusicDownloaderQtApp(QMainWindow):
         self.music_page.album_opened.connect(self.open_album_detail)
         self.music_page.download_all_artist.connect(self.download_all_for_artist)
         self.music_page.download_all_album.connect(self.download_all_for_album)
-        self.music_page.select_all_album_tracks.connect(self.toggle_select_all_album_tracks)
         self.music_page.back_from_artist.connect(self.close_artist_detail)
         self.music_page.back_from_album.connect(self.close_album_detail)
         self.music_page.clear_selection.connect(self.clear_music_selection)
@@ -981,16 +980,6 @@ class MusicDownloaderQtApp(QMainWindow):
             self.music_page.set_results(self.search_results, self.selected_ids, self.last_music_mode)
         else:
             self.music_page.show_empty("Discover music", "Use the search bar above to find artists, albums, or songs.")
-
-    def toggle_select_all_album_tracks(self) -> None:
-        if not self.album_detail_tracks:
-            return
-        all_ids = {t.id for t in self.album_detail_tracks}
-        if all_ids.issubset(self.selected_ids):
-            self.selected_ids.difference_update(all_ids)
-        else:
-            self.selected_ids.update(all_ids)
-        self.music_page.update_selection(self.selected_ids, busy=self._review_busy)
 
     def download_all_for_album(self, album: SearchResult) -> None:
         if self.album_detail_tracks:

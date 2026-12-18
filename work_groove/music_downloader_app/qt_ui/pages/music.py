@@ -46,7 +46,6 @@ class MusicPage(QWidget):
     album_opened = Signal(object)        # SearchResult
     download_all_artist = Signal(object) # SearchResult
     download_all_album = Signal(object)  # SearchResult
-    select_all_album_tracks = Signal()
     back_from_artist = Signal()
     back_from_album = Signal()
     clear_selection = Signal()
@@ -59,8 +58,6 @@ class MusicPage(QWidget):
         self._theme_name = theme_name
         self._widgets_by_id: dict[str, QWidget] = {}
         self._saved_artists: list[SearchResult] = []
-        self._album_select_all_btn: QPushButton | None = None
-        self._album_track_count = 0
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 14)
@@ -116,7 +113,6 @@ class MusicPage(QWidget):
 
     def show_loading(self, mode: str) -> None:
         self._widgets_by_id.clear()
-        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(True)
         self.status_label.setText("Searching music catalogs...")
@@ -131,7 +127,6 @@ class MusicPage(QWidget):
 
     def show_empty(self, title: str, message: str, *, show_retry: bool = False) -> None:
         self._widgets_by_id.clear()
-        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(False)
         self.status_label.setText(message)
@@ -175,7 +170,6 @@ class MusicPage(QWidget):
 
     def set_results(self, results: list[SearchResult], selected_ids: set[str], mode: str) -> None:
         self._widgets_by_id.clear()
-        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(False)
 
@@ -267,7 +261,6 @@ class MusicPage(QWidget):
 
     def show_artist_loading(self, artist: SearchResult) -> None:
         self._widgets_by_id.clear()
-        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(True)
         self.status_label.setText(f"Loading albums and singles for {artist.title}...")
@@ -287,7 +280,6 @@ class MusicPage(QWidget):
         checking_updates: bool = False,
     ) -> None:
         self._widgets_by_id.clear()
-        self._album_select_all_btn = None
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(checking_updates)
         self.status_label.setText("Checking for new releases..." if checking_updates else "")
@@ -383,8 +375,6 @@ class MusicPage(QWidget):
 
     def show_album_loading(self, album: SearchResult, *, back_label: str = "Back to results") -> None:
         self._widgets_by_id.clear()
-        self._album_select_all_btn = None
-        self._album_track_count = 0
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(True)
         self.status_label.setText(f"Loading tracklist for {album.title}...")
@@ -403,7 +393,6 @@ class MusicPage(QWidget):
         total_duration: str = "",
     ) -> None:
         self._widgets_by_id.clear()
-        self._album_track_count = len(tracks)
         _clear_layout(self.content_layout)
         self.loading_bar.setVisible(False)
         self.status_label.setText("")
@@ -461,7 +450,6 @@ class MusicPage(QWidget):
             self.content_layout.addWidget(empty)
 
         self.content_layout.addStretch(1)
-        self._update_album_select_all_label(selected_ids)
         self.selection_bar.update_count(len(selected_ids))
 
     def _add_album_header(
@@ -537,31 +525,17 @@ class MusicPage(QWidget):
         dl_all_btn.clicked.connect(lambda: self.download_all_album.emit(album))
         btn_row.addWidget(dl_all_btn)
 
-        select_all_btn = QPushButton("Select all songs")
-        select_all_btn.setCursor(Qt.PointingHandCursor)
-        select_all_btn.setEnabled(allow_actions)
-        select_all_btn.clicked.connect(self.select_all_album_tracks.emit)
-        self._album_select_all_btn = select_all_btn
-        btn_row.addWidget(select_all_btn)
-
         btn_row.addStretch(1)
         col.addLayout(btn_row)
         hl.addLayout(col, 1)
 
         self.content_layout.addWidget(hero)
 
-    def _update_album_select_all_label(self, selected_ids: set[str]) -> None:
-        if self._album_select_all_btn is None or self._album_track_count <= 0:
-            return
-        all_selected = len(selected_ids) >= self._album_track_count
-        self._album_select_all_btn.setText("Deselect all" if all_selected else "Select all songs")
-
     def update_selection(self, selected_ids: set[str], *, busy: bool = False) -> None:
         """Update selected state in place without rebuilding any cards or rows."""
         for result_id, widget in self._widgets_by_id.items():
             if hasattr(widget, "set_selected"):
                 widget.set_selected(result_id in selected_ids)  # type: ignore[attr-defined]
-        self._update_album_select_all_label(selected_ids)
         self.selection_bar.update_count(len(selected_ids), busy=busy)
 
     def apply_theme(self, theme_name: str) -> None:
