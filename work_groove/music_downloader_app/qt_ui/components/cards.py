@@ -401,6 +401,8 @@ class AlbumCard(_SelectableCardBase):
 class SongRow(_SelectableCardBase):
     """Compact Spotify-inspired track list row."""
 
+    subtitles_requested = Signal(object)  # SearchResult
+
     def __init__(
         self,
         index: int,
@@ -459,6 +461,23 @@ class SongRow(_SelectableCardBase):
             owned_pill.setObjectName("OwnedPill")
             owned_pill.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
             row.addWidget(owned_pill)
+
+            if result.raw_data.get("_missing_subtitles"):
+                sub_btn = QPushButton("Subtitles")
+                sub_btn.setObjectName("SubtitlesButton")
+                sub_btn.setCursor(Qt.PointingHandCursor)
+                sub_btn.setIcon(get_icon("subtitles", color="#60A5FA", size=13))
+                sub_btn.setIconSize(QSize(13, 13))
+                sub_btn.setToolTip("Download subtitles (.srt) only")
+                sub_btn.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+
+                def _on_sub_click(_checked: bool = False, btn: QPushButton = sub_btn) -> None:
+                    btn.setEnabled(False)
+                    btn.setText("Fetching...")
+                    self.subtitles_requested.emit(self.result)
+
+                sub_btn.clicked.connect(_on_sub_click)
+                row.addWidget(sub_btn)
 
         duration = ""
         if " - " in (result.subtitle or ""):

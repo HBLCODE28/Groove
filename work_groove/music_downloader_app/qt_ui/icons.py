@@ -164,6 +164,16 @@ _TABLER_SVGS: dict[str, str] = {
         '<path d="M12 17.75l-6.172 3.245l1.179 -6.873l-5 -4.867l6.9 -1l3.086 -6.253l3.086 6.253l6.9 1l-5 4.867l1.179 6.873z" />'
         "</svg>"
     ),
+    "subtitles": (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
+        'stroke="{color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<rect x="3" y="5" width="18" height="14" rx="3" />'
+        '<path d="M7 13h4" />'
+        '<path d="M14 13h3" />'
+        '<path d="M7 16h3" />'
+        '<path d="M13 16h4" />'
+        "</svg>"
+    ),
 }
 
 _PIXMAP_CACHE: dict[tuple[str, str, int, int], QPixmap] = {}

@@ -483,6 +483,28 @@ QLabel#MissingPill {{
     font-weight: 700;
 }}
 
+QPushButton#SubtitlesButton {{
+    background-color: rgba(59, 130, 246, 36);
+    color: #60A5FA;
+    border: 1px solid rgba(59, 130, 246, 115);
+    border-radius: 7px;
+    padding: 2px 9px;
+    font-size: 8pt;
+    font-weight: 700;
+    min-height: 20px;
+}}
+
+QPushButton#SubtitlesButton:hover {{
+    background-color: rgba(59, 130, 246, 68);
+    border-color: rgba(96, 165, 250, 180);
+}}
+
+QPushButton#SubtitlesButton:disabled {{
+    background-color: rgba(148, 163, 184, 24);
+    color: {p.text_muted};
+    border-color: rgba(148, 163, 184, 60);
+}}
+
 QLabel#DurationOverlay {{
     background-color: {p.overlay_bg};
     color: #F5F5F5;

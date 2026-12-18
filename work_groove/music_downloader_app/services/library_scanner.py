@@ -34,6 +34,21 @@ def _clean_filename_stem(stem: str, artist_name: str = "") -> str:
     return value
 
 
+def has_subtitles_for_audio(audio_path: Path) -> bool:
+    """Return True if a non-empty .srt subtitle file already exists for this audio file."""
+    candidates = (
+        audio_path.parent / "Subtitles" / f"{audio_path.stem}.srt",
+        audio_path.parent / f"{audio_path.stem}.srt",
+    )
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 @dataclass(slots=True)
 class ArtistLocalLibrary:
     """Snapshot of audio files and album folders already present on disk for one artist."""
@@ -41,10 +56,24 @@ class ArtistLocalLibrary:
     artist_dir: Path | None = None
     track_keys: set[str] = field(default_factory=set)
     album_track_counts: dict[str, int] = field(default_factory=dict)
+    track_paths: dict[str, list[Path]] = field(default_factory=dict)
+    all_audio_paths: list[Path] = field(default_factory=list)
 
     def has_track(self, title: str) -> bool:
         key = _norm_key(title)
         return bool(key and key in self.track_keys)
+
+    def get_track_paths(self, title: str) -> list[Path]:
+        key = _norm_key(title)
+        if not key:
+            return []
+        return list(self.track_paths.get(key, ()))
+
+    def missing_subtitle_paths_for_track(self, title: str) -> list[Path]:
+        return [path for path in self.get_track_paths(title) if not has_subtitles_for_audio(path)]
+
+    def all_missing_subtitle_paths(self) -> list[Path]:
+        return [path for path in self.all_audio_paths if not has_subtitles_for_audio(path)]
 
     def album_status(self, album_title: str) -> tuple[bool, int]:
         key = _norm_key(album_title)
@@ -96,6 +125,8 @@ class LocalLibraryScanner:
 
         track_keys: set[str] = set()
         album_counts: dict[str, int] = {}
+        track_paths: dict[str, list[Path]] = {}
+        all_audio_paths: list[Path] = []
 
         try:
             for path in artist_dir.rglob("*"):
@@ -107,10 +138,12 @@ class LocalLibraryScanner:
                 except OSError:
                     continue
 
+                all_audio_paths.append(path)
                 cleaned = _clean_filename_stem(path.stem, artist_name)
                 key = _norm_key(cleaned)
                 if key:
                     track_keys.add(key)
+                    track_paths.setdefault(key, []).append(path)
 
                 # Track album subfolder counts (excluding Singles / Covers)
                 if path.parent != artist_dir:
@@ -128,4 +161,6 @@ class LocalLibraryScanner:
             artist_dir=artist_dir,
             track_keys=track_keys,
             album_track_counts=album_counts,
+            track_paths=track_paths,
+            all_audio_paths=all_audio_paths,
         )

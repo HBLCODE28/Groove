@@ -48,6 +48,9 @@ class MusicPage(QWidget):
     album_opened = Signal(object)        # SearchResult
     download_all_artist = Signal(object) # SearchResult
     download_all_album = Signal(object)  # SearchResult
+    download_subtitles_song = Signal(object)    # SearchResult
+    download_subtitles_album = Signal(object)   # SearchResult
+    download_subtitles_artist = Signal(object)  # SearchResult
     back_from_artist = Signal()
     back_from_album = Signal()
     clear_selection = Signal()
@@ -266,6 +269,7 @@ class MusicPage(QWidget):
             for idx, res in enumerate(songs, start=1):
                 row = SongRow(idx, res, selected=res.id in selected_ids, theme_name=self._theme_name)
                 row.toggled.connect(self.result_toggled.emit)
+                row.subtitles_requested.connect(self.download_subtitles_song.emit)
                 self._widgets_by_id[res.id] = row
                 list_wrap.addWidget(row)
             self.content_layout.addLayout(list_wrap)
@@ -323,6 +327,7 @@ class MusicPage(QWidget):
             for idx, res in enumerate(singles, start=1):
                 row = SongRow(idx, res, selected=res.id in selected_ids, theme_name=self._theme_name)
                 row.toggled.connect(self.result_toggled.emit)
+                row.subtitles_requested.connect(self.download_subtitles_song.emit)
                 self._widgets_by_id[res.id] = row
                 list_wrap.addWidget(row)
             self.content_layout.addLayout(list_wrap)
@@ -400,6 +405,22 @@ class MusicPage(QWidget):
         fav_btn.clicked.connect(_toggle_header_fav)
         hl.addWidget(fav_btn, 0, Qt.AlignVCenter)
 
+        artist_missing_subs = int(artist.raw_data.get("_missing_subs_count") or 0)
+        if allow_download_all and artist_missing_subs > 0:
+            subs_btn = QPushButton(f"Subtitles only ({artist_missing_subs})")
+            subs_btn.setCursor(Qt.PointingHandCursor)
+            subs_btn.setIcon(get_icon("subtitles", color=palette.text_secondary, size=16))
+            subs_btn.setIconSize(QSize(16, 16))
+            subs_btn.setToolTip("Download missing .srt subtitles for already downloaded songs by this artist")
+
+            def _on_artist_subs(_checked: bool = False, btn: QPushButton = subs_btn) -> None:
+                btn.setEnabled(False)
+                btn.setText("Fetching subtitles...")
+                self.download_subtitles_artist.emit(artist)
+
+            subs_btn.clicked.connect(_on_artist_subs)
+            hl.addWidget(subs_btn, 0, Qt.AlignVCenter)
+
         dl_all_btn = QPushButton("Download all")
         dl_all_btn.setObjectName("PrimaryButton")
         dl_all_btn.setCursor(Qt.PointingHandCursor)
@@ -436,11 +457,15 @@ class MusicPage(QWidget):
         self.status_label.setText("")
         owned_count = sum(1 for t in tracks if t.raw_data.get("_owned"))
         missing_count = max(0, len(tracks) - owned_count)
+        missing_subs_count = sum(
+            1 for t in tracks if t.raw_data.get("_owned") and t.raw_data.get("_missing_subtitles")
+        )
         self._add_album_header(
             album,
             track_count=len(tracks),
             owned_count=owned_count,
             missing_count=missing_count,
+            missing_subs_count=missing_subs_count,
             total_duration=total_duration,
             back_label=back_label,
             allow_actions=bool(tracks),
@@ -480,6 +505,7 @@ class MusicPage(QWidget):
                 pos = int(track.raw_data.get("_track_number") or idx)
                 row = SongRow(pos, track, selected=track.id in selected_ids, theme_name=self._theme_name)
                 row.toggled.connect(self.result_toggled.emit)
+                row.subtitles_requested.connect(self.download_subtitles_song.emit)
                 self._widgets_by_id[track.id] = row
                 list_wrap.addWidget(row)
             self.content_layout.addLayout(list_wrap)
@@ -501,6 +527,7 @@ class MusicPage(QWidget):
         track_count: int | None,
         owned_count: int = 0,
         missing_count: int = 0,
+        missing_subs_count: int = 0,
         total_duration: str,
         back_label: str,
         allow_actions: bool,
@@ -593,6 +620,21 @@ class MusicPage(QWidget):
         dl_all_btn.setIconSize(QSize(16, 16))
         dl_all_btn.clicked.connect(lambda: self.download_all_album.emit(album))
         btn_row.addWidget(dl_all_btn)
+
+        if allow_actions and missing_subs_count > 0:
+            subs_btn = QPushButton(f"Download subtitles only ({missing_subs_count})")
+            subs_btn.setCursor(Qt.PointingHandCursor)
+            subs_btn.setIcon(get_icon("subtitles", color=palette.text_secondary, size=16))
+            subs_btn.setIconSize(QSize(16, 16))
+            subs_btn.setToolTip("Download missing .srt subtitles for already downloaded songs in this album")
+
+            def _on_album_subs(_checked: bool = False, btn: QPushButton = subs_btn) -> None:
+                btn.setEnabled(False)
+                btn.setText("Fetching subtitles...")
+                self.download_subtitles_album.emit(album)
+
+            subs_btn.clicked.connect(_on_album_subs)
+            btn_row.addWidget(subs_btn)
 
         btn_row.addStretch(1)
         col.addLayout(btn_row)

@@ -46,7 +46,7 @@ from music_downloader_app.qt_ui.theme import build_stylesheet
 from music_downloader_app.services.artist_cache import ArtistCacheService, DailySearchCache
 from music_downloader_app.services.downloads import DownloadService
 from music_downloader_app.services.history import HistoryService
-from music_downloader_app.services.library_scanner import LocalLibraryScanner
+from music_downloader_app.services.library_scanner import LocalLibraryScanner, _clean_filename_stem
 from music_downloader_app.services.musicbrainz import MusicMetadataService
 from music_downloader_app.services.playlist_import import PlaylistImportService
 from music_downloader_app.services.settings import SettingsService
@@ -260,6 +260,9 @@ class MusicDownloaderQtApp(QMainWindow):
         self.music_page.album_opened.connect(self.open_album_detail)
         self.music_page.download_all_artist.connect(self.download_all_for_artist)
         self.music_page.download_all_album.connect(self.download_all_for_album)
+        self.music_page.download_subtitles_song.connect(self.download_subtitles_for_song)
+        self.music_page.download_subtitles_album.connect(self.download_subtitles_for_album)
+        self.music_page.download_subtitles_artist.connect(self.download_subtitles_for_artist)
         self.music_page.back_from_artist.connect(self.close_artist_detail)
         self.music_page.back_from_album.connect(self.close_album_detail)
         self.music_page.clear_selection.connect(self.clear_music_selection)
@@ -1023,7 +1026,19 @@ class MusicDownloaderQtApp(QMainWindow):
                     alb.raw_data.pop("_missing_count", None)
 
         for sng in singles:
-            sng.raw_data["_owned"] = lib.has_track(sng.title)
+            owned_song = lib.has_track(sng.title)
+            sng.raw_data["_owned"] = owned_song
+            missing_sub_paths = lib.missing_subtitle_paths_for_track(sng.title) if owned_song else []
+            sng.raw_data["_missing_subtitles"] = bool(missing_sub_paths)
+            sng.raw_data["_missing_sub_paths"] = [str(p) for p in missing_sub_paths]
+
+        if (
+            self.artist_detail_artist is not None
+            and self.artist_detail_artist.title.casefold() == artist_name.casefold()
+        ):
+            artist_missing_subs = lib.all_missing_subtitle_paths()
+            self.artist_detail_artist.raw_data["_missing_subs_count"] = len(artist_missing_subs)
+            self.artist_detail_artist.raw_data["_missing_sub_paths"] = [str(p) for p in artist_missing_subs]
 
     def _annotate_results_ownership(
         self,
@@ -1047,7 +1062,15 @@ class MusicDownloaderQtApp(QMainWindow):
                 res.raw_data["_owned"] = owned
                 res.raw_data["_owned_count"] = count
             else:
-                res.raw_data["_owned"] = lib.has_track(res.title)  # type: ignore[attr-defined]
+                owned_song = lib.has_track(res.title)  # type: ignore[attr-defined]
+                res.raw_data["_owned"] = owned_song
+                missing_sub_paths = (
+                    lib.missing_subtitle_paths_for_track(res.title)  # type: ignore[attr-defined]
+                    if owned_song
+                    else []
+                )
+                res.raw_data["_missing_subtitles"] = bool(missing_sub_paths)
+                res.raw_data["_missing_sub_paths"] = [str(p) for p in missing_sub_paths]
 
     def close_album_detail(self) -> None:
         self.album_detail_album = None
@@ -1077,6 +1100,214 @@ class MusicDownloaderQtApp(QMainWindow):
             self._start_music_review_preparation(targets, scan_suspicious=False)
         else:
             self._start_music_review_preparation([album], scan_suspicious=False)
+
+    # ── Subtitles-Only Downloads ────────────────────────────────────────
+
+    def _build_subtitle_tasks_from_song(
+        self,
+        song: SearchResult,
+        *,
+        default_artist: str = "",
+        default_album: str = "",
+    ) -> list[dict]:
+        raw_paths = song.raw_data.get("_missing_sub_paths") or []
+        paths = [Path(p) for p in raw_paths if p]
+        artist_name = (song.artist_name or default_artist or "").strip()
+        if not paths and artist_name:
+            lib = LocalLibraryScanner.scan_artist(self.settings.download_folder, artist_name)
+            paths = lib.missing_subtitle_paths_for_track(song.title)
+        if not paths:
+            return []
+
+        album_title = default_album
+        if not album_title:
+            releases = song.raw_data.get("releases") or []
+            if releases and isinstance(releases[0], dict):
+                album_title = str(releases[0].get("title") or "").strip()
+
+        duration_seconds: int | None = None
+        raw_len = song.raw_data.get("length")
+        if raw_len:
+            try:
+                val = int(raw_len)
+                duration_seconds = val // 1000 if val > 10_000 else val
+            except Exception:
+                duration_seconds = None
+
+        return [
+            {
+                "audio_path": path,
+                "artist_name": artist_name,
+                "track_title": song.title,
+                "album_title": album_title or None,
+                "duration_seconds": duration_seconds,
+            }
+            for path in paths
+        ]
+
+    @staticmethod
+    def _read_audio_subtitle_metadata(audio_path: Path, fallback_artist: str) -> dict:
+        artist_name = fallback_artist.strip()
+        track_title = _clean_filename_stem(audio_path.stem, artist_name) or audio_path.stem
+        album_title: str | None = None
+        parent_name = audio_path.parent.name.strip()
+        if parent_name and parent_name.lower() not in {"singles", "covers", artist_name.lower()}:
+            album_title = parent_name
+        duration_seconds: int | None = None
+
+        try:
+            from mutagen import File as MutagenFile  # type: ignore
+
+            audio = MutagenFile(str(audio_path), easy=True)
+            if audio is not None:
+                if getattr(audio, "info", None) and getattr(audio.info, "length", None):
+                    duration_seconds = int(round(float(audio.info.length)))
+                if getattr(audio, "tags", None):
+                    tag_artist = audio.tags.get("artist")
+                    tag_title = audio.tags.get("title")
+                    tag_album = audio.tags.get("album")
+                    if tag_artist and str(tag_artist[0]).strip():
+                        artist_name = str(tag_artist[0]).strip()
+                    if tag_title and str(tag_title[0]).strip():
+                        track_title = str(tag_title[0]).strip()
+                    if tag_album and str(tag_album[0]).strip():
+                        album_title = str(tag_album[0]).strip()
+        except Exception:
+            pass
+
+        return {
+            "audio_path": audio_path,
+            "artist_name": artist_name,
+            "track_title": track_title,
+            "album_title": album_title,
+            "duration_seconds": duration_seconds,
+        }
+
+    def download_subtitles_for_song(self, song: SearchResult) -> None:
+        default_artist = (
+            (self.album_detail_album.artist_name if self.album_detail_album else None)
+            or (self.artist_detail_artist.title if self.artist_detail_artist else "")
+            or ""
+        )
+        default_album = self.album_detail_album.title if self.album_detail_album else ""
+        tasks = self._build_subtitle_tasks_from_song(
+            song,
+            default_artist=default_artist,
+            default_album=default_album,
+        )
+        if not tasks:
+            self._refresh_active_music_ownership_view()
+            return
+        self._start_subtitles_download_worker(tasks, label=song.title)
+
+    def download_subtitles_for_album(self, album: SearchResult) -> None:
+        default_artist = (album.artist_name or (self.artist_detail_artist.title if self.artist_detail_artist else "") or "").strip()
+        tasks: list[dict] = []
+        seen_paths: set[str] = set()
+        for track in self.album_detail_tracks:
+            if not track.raw_data.get("_owned") or not track.raw_data.get("_missing_subtitles"):
+                continue
+            for task in self._build_subtitle_tasks_from_song(
+                track,
+                default_artist=default_artist,
+                default_album=album.title,
+            ):
+                key = str(task["audio_path"]).casefold()
+                if key not in seen_paths:
+                    seen_paths.add(key)
+                    tasks.append(task)
+        if not tasks:
+            self._refresh_active_music_ownership_view()
+            return
+        self._start_subtitles_download_worker(tasks, label=album.title)
+
+    def download_subtitles_for_artist(self, artist: SearchResult) -> None:
+        lib = LocalLibraryScanner.scan_artist(self.settings.download_folder, artist.title)
+        missing_paths = lib.all_missing_subtitle_paths()
+        if not missing_paths:
+            self._refresh_active_music_ownership_view()
+            return
+        tasks = [self._read_audio_subtitle_metadata(path, artist.title) for path in missing_paths]
+        self._start_subtitles_download_worker(tasks, label=artist.title)
+
+    def _start_subtitles_download_worker(self, tasks: list[dict], *, label: str) -> None:
+        count = len(tasks)
+        self.toast.show_message(
+            f"Fetching subtitles for {count} song{'s' if count != 1 else ''}...",
+            kind="info",
+        )
+
+        def _worker() -> None:
+            saved = 0
+            not_found = 0
+            lyrics_service = self.download_service.lyrics_service
+
+            def _fetch_one(task: dict) -> bool:
+                audio_path: Path = task["audio_path"]
+                try:
+                    _plain, synced = lyrics_service.fetch_lyrics_bundle(
+                        artist_name=str(task.get("artist_name") or ""),
+                        track_title=str(task.get("track_title") or ""),
+                        album_title=task.get("album_title"),
+                        duration_seconds=task.get("duration_seconds"),
+                    )
+                    if synced:
+                        saved_path = lyrics_service.save_srt_for_mp3(audio_path, synced, subfolder="Subtitles")
+                        return saved_path is not None
+                except Exception as exc:
+                    self.logger.debug("Subtitles-only fetch failed for %s: %s", audio_path, exc)
+                return False
+
+            if count == 1:
+                if _fetch_one(tasks[0]):
+                    saved = 1
+                else:
+                    not_found = 1
+            else:
+                with ThreadPoolExecutor(max_workers=4, thread_name_prefix="groove-subtitles") as pool:
+                    for ok in pool.map(_fetch_one, tasks):
+                        if ok:
+                            saved += 1
+                        else:
+                            not_found += 1
+
+            self.event_queue.put(
+                (
+                    "subtitles_download_done",
+                    {"saved": saved, "not_found": not_found, "label": label},
+                )
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_active_music_ownership_view(self) -> None:
+        if self.album_detail_album is not None:
+            self._annotate_results_ownership(
+                self.album_detail_tracks,
+                default_artist=self.album_detail_album.artist_name or "",
+            )
+            self.music_page.show_album_detail(
+                self.album_detail_album,
+                self.album_detail_tracks,
+                self.selected_ids,
+                back_label=self._album_back_label(),
+                total_duration=self._format_total_duration(self.album_detail_tracks),
+            )
+        elif self.artist_detail_artist is not None:
+            self._annotate_artist_catalog_ownership(
+                self.artist_detail_artist.title,
+                self.artist_detail_albums,
+                self.artist_detail_singles,
+            )
+            self.music_page.show_artist_detail(
+                self.artist_detail_artist,
+                self.artist_detail_albums,
+                self.artist_detail_singles,
+                self.selected_ids,
+            )
+        elif self.search_results:
+            self._annotate_results_ownership(self.search_results)
+            self.music_page.set_results(self.search_results, self.selected_ids, self.last_music_mode)
 
     # ── Favorites, New Releases Feed, and Playlist Import ───────────────
 
@@ -1769,6 +2000,27 @@ class MusicDownloaderQtApp(QMainWindow):
                 else:
                     self._pending_track_prompt_result = ("skip", None)
                 wait_event.set()
+            elif event_type == "subtitles_download_done" and isinstance(payload, dict):
+                saved = int(payload.get("saved") or 0)
+                not_found = int(payload.get("not_found") or 0)
+                label = str(payload.get("label") or "").strip()
+                self._refresh_active_music_ownership_view()
+                if saved > 0 and not_found == 0:
+                    self.toast.show_message(
+                        f"Downloaded subtitles for {saved} song{'s' if saved != 1 else ''}.",
+                        kind="success",
+                    )
+                elif saved > 0 and not_found > 0:
+                    self.toast.show_message(
+                        f"Downloaded subtitles for {saved} song{'s' if saved != 1 else ''} ({not_found} had no synced subtitles on LRCLIB).",
+                        kind="info",
+                    )
+                else:
+                    suffix = f" for {label}" if label else ""
+                    self.toast.show_message(
+                        f"No synced subtitles found on LRCLIB{suffix}.",
+                        kind="warning",
+                    )
             elif event_type == "queue" and isinstance(payload, QueueSnapshot):
                 self._apply_queue_snapshot(payload)
 
