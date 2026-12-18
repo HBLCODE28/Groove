@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from music_downloader_app.models import DownloadQueueItem, QueueSnapshot, SearchResult, SettingsData
+from music_downloader_app.services.lyrics import LyricsService
 from music_downloader_app.services.musicbrainz import MusicMetadataService
 from music_downloader_app.services.youtube import (
     DownloadCanceledError,
@@ -100,6 +101,7 @@ class DownloadService:
     ) -> None:
         self.metadata_service = metadata_service
         self.youtube_service = youtube_service
+        self.lyrics_service = LyricsService()
         self.settings = settings
         self.listener = listener
         self.track_not_found_handler = track_not_found_handler
@@ -481,6 +483,26 @@ class DownloadService:
         **kwargs,
     ) -> Path | None:
         """Download a track and offer interactive Retry / Skip when no verified match is found."""
+        if (
+            getattr(self.settings, "embed_lyrics", True)
+            and kwargs.get("media_format") == "mp3"
+            and isinstance(kwargs.get("metadata"), dict)
+            and not kwargs["metadata"].get("lyrics")
+        ):
+            try:
+                meta = dict(kwargs["metadata"])
+                lyrics = self.lyrics_service.fetch_lyrics(
+                    artist_name=artist_name,
+                    track_title=track_title,
+                    album_title=meta.get("album"),
+                    duration_seconds=kwargs.get("expected_duration_seconds"),
+                )
+                if lyrics:
+                    meta["lyrics"] = lyrics
+                    kwargs["metadata"] = meta
+            except Exception:
+                pass
+
         current_query = query
         relaxed = False
         while True:

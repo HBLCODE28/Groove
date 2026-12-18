@@ -98,6 +98,7 @@ class ArtistCacheService:
                 ordered = sorted(
                     self._data.items(),
                     key=lambda kv: (
+                        1 if kv[1].get("favorite") else 0,
                         1 if kv[1].get("downloaded") else 0,
                         str(kv[1].get("last_downloaded_at") or ""),
                         str(kv[1].get("last_checked_at") or ""),
@@ -168,23 +169,60 @@ class ArtistCacheService:
             self._data[key] = entry
             self._save_unlocked()
 
+    def is_favorite(self, artist_name: str, musicbrainz_id: str | None = None) -> bool:
+        key = self._artist_key(artist_name, musicbrainz_id)
+        if not key:
+            return False
+        with self._lock:
+            entry = self._data.get(key)
+            return bool(entry and entry.get("favorite"))
+
+    def toggle_favorite(self, artist: SearchResult) -> bool:
+        """Toggle favorite status for an artist and return the new favorite state."""
+        clean_name = str(artist.artist_name or artist.title or "").strip()
+        key = self._artist_key(clean_name, artist.musicbrainz_id)
+        if not key:
+            return False
+        now = datetime.now().strftime("%Y-%m-%d %H:%M")
+        with self._lock:
+            entry = self._data.get(key) or {}
+            new_state = not bool(entry.get("favorite"))
+            if "artist" not in entry or artist.musicbrainz_id:
+                entry["artist"] = _serialize_result(artist)
+            entry["favorite"] = new_state
+            if new_state:
+                entry["favorited_at"] = now
+            self._data[key] = entry
+            self._save_unlocked()
+            return new_state
+
     def get_remembered_artists(self, limit: int = 16) -> list[SearchResult]:
-        """Return artists the user has downloaded from, most recently downloaded first."""
+        """Return favorited and downloaded artists, favorites first."""
         with self._lock:
             items = [
                 entry for entry in self._data.values()
-                if entry.get("downloaded") and isinstance(entry.get("artist"), dict)
+                if (entry.get("favorite") or entry.get("downloaded")) and isinstance(entry.get("artist"), dict)
             ]
         items.sort(
-            key=lambda e: (str(e.get("last_downloaded_at") or ""), int(e.get("downloaded_count") or 0)),
+            key=lambda e: (
+                1 if e.get("favorite") else 0,
+                str(e.get("favorited_at") or ""),
+                str(e.get("last_downloaded_at") or ""),
+                int(e.get("downloaded_count") or 0),
+            ),
             reverse=True,
         )
         results: list[SearchResult] = []
         for entry in items[:limit]:
             art = _deserialize_result(entry["artist"])
             if art is not None:
+                art.raw_data["_is_favorite"] = bool(entry.get("favorite"))
                 results.append(art)
         return results
+
+    def get_artists_for_update_check(self, limit: int = 24) -> list[SearchResult]:
+        """Return all favorited and downloaded artists to check for new releases."""
+        return self.get_remembered_artists(limit=limit)
 
     def get_cached_catalog(self, artist: SearchResult) -> tuple[SearchResult | None, list[SearchResult], list[SearchResult]] | None:
         """Return (cached_artist, albums, singles) if this artist has a cached catalog."""
@@ -206,16 +244,16 @@ class ArtistCacheService:
                 return None
             return cached_art, albums, singles
 
-    def save_catalog(
+    def save_catalog_diff(
         self,
         artist: SearchResult,
         albums: list[SearchResult],
         singles: list[SearchResult],
-    ) -> tuple[int, int]:
-        """Save artist catalog to cache and return (new_albums_count, new_singles_count)."""
+    ) -> tuple[list[SearchResult], list[SearchResult]]:
+        """Save artist catalog to cache and return (new_albums, new_singles) discovered."""
         key = self._artist_key(artist.artist_name or artist.title, artist.musicbrainz_id)
         if not key:
-            return 0, 0
+            return [], []
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
 
         with self._lock:
@@ -226,8 +264,8 @@ class ArtistCacheService:
             old_album_ids = {_release_identity(r) for r in old_albums}
             old_single_ids = {_release_identity(r) for r in old_singles}
 
-            new_albums = sum(1 for r in albums if _release_identity(r) not in old_album_ids) if old_albums else 0
-            new_singles = sum(1 for r in singles if _release_identity(r) not in old_single_ids) if old_singles else 0
+            new_albums = [r for r in albums if _release_identity(r) not in old_album_ids] if old_albums else []
+            new_singles = [r for r in singles if _release_identity(r) not in old_single_ids] if old_singles else []
 
             entry["artist"] = _serialize_result(artist)
             entry["albums"] = [_serialize_result(r) for r in albums]
@@ -236,6 +274,16 @@ class ArtistCacheService:
             self._data[key] = entry
             self._save_unlocked()
             return new_albums, new_singles
+
+    def save_catalog(
+        self,
+        artist: SearchResult,
+        albums: list[SearchResult],
+        singles: list[SearchResult],
+    ) -> tuple[int, int]:
+        """Save artist catalog to cache and return (new_albums_count, new_singles_count)."""
+        new_albums, new_singles = self.save_catalog_diff(artist, albums, singles)
+        return len(new_albums), len(new_singles)
 
     def get_cached_album_tracks(self, artist_name: str, album_id: str) -> list[SearchResult] | None:
         if not album_id:

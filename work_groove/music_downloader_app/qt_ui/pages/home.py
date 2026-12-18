@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from music_downloader_app.config import APP_NAME
 from music_downloader_app.models import HistoryEntry, QueueSnapshot, RecentSearch, SearchResult
-from music_downloader_app.qt_ui.components.cards import ArtistCard
+from music_downloader_app.qt_ui.components.cards import AlbumCard, ArtistCard, SongRow
 from music_downloader_app.qt_ui.components.flow_grid import ResponsiveGrid
 from music_downloader_app.qt_ui.components.spinning_record import SpinningRecordWidget
 from music_downloader_app.qt_ui.icons import get_icon
@@ -78,6 +78,10 @@ class HomePage(QWidget):
     replay_search = Signal(object)  # RecentSearch
     open_path = Signal(str)
     artist_opened = Signal(object)  # SearchResult
+    artist_favorite_toggled = Signal(object)  # SearchResult
+    check_new_releases = Signal()
+    album_opened = Signal(object)  # SearchResult
+    release_download_requested = Signal(object)  # SearchResult
 
     def __init__(self, theme_name: str = "dark", parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -193,17 +197,52 @@ class HomePage(QWidget):
         sa_header = QHBoxLayout()
         sa_title = QLabel("Your artists")
         sa_title.setObjectName("SectionTitle")
-        sa_hint = QLabel("Cached for instant access — checks for new releases automatically")
+        sa_hint = QLabel("Favorites & downloaded artists")
         sa_hint.setObjectName("SmallMuted")
+        self.check_releases_btn = QPushButton("Check for new releases")
+        self.check_releases_btn.setCursor(Qt.PointingHandCursor)
+        self.check_releases_btn.clicked.connect(self.check_new_releases.emit)
         sa_header.addWidget(sa_title)
         sa_header.addSpacing(8)
         sa_header.addWidget(sa_hint, 1)
+        sa_header.addWidget(self.check_releases_btn)
         sa_layout.addLayout(sa_header)
+
+        self.releases_loading_bar = QProgressBar()
+        self.releases_loading_bar.setObjectName("LoadingProgressBar")
+        self.releases_loading_bar.setRange(0, 0)
+        self.releases_loading_bar.setTextVisible(False)
+        self.releases_loading_bar.setFixedHeight(4)
+        self.releases_loading_bar.setVisible(False)
+        sa_layout.addWidget(self.releases_loading_bar)
+
         self.saved_artists_grid_wrap = QVBoxLayout()
         self.saved_artists_grid_wrap.setContentsMargins(0, 0, 0, 0)
         sa_layout.addLayout(self.saved_artists_grid_wrap)
         self.saved_artists_section.setVisible(False)
         self.body.addWidget(self.saved_artists_section)
+
+        # New Releases feed (populated when "Check for new releases" finds fresh albums/singles)
+        self.new_releases_section = QWidget()
+        self.new_releases_section.setObjectName("TransparentWidget")
+        nr_layout = QVBoxLayout(self.new_releases_section)
+        nr_layout.setContentsMargins(0, 0, 0, 0)
+        nr_layout.setSpacing(10)
+        nr_header = QHBoxLayout()
+        nr_title = QLabel("New releases")
+        nr_title.setObjectName("SectionTitle")
+        self.nr_dismiss_btn = QPushButton("Clear")
+        self.nr_dismiss_btn.setObjectName("GhostButton")
+        self.nr_dismiss_btn.setCursor(Qt.PointingHandCursor)
+        self.nr_dismiss_btn.clicked.connect(lambda: self.update_new_releases([], []))
+        nr_header.addWidget(nr_title, 1)
+        nr_header.addWidget(self.nr_dismiss_btn)
+        nr_layout.addLayout(nr_header)
+        self.new_releases_body = QVBoxLayout()
+        self.new_releases_body.setSpacing(12)
+        nr_layout.addLayout(self.new_releases_body)
+        self.new_releases_section.setVisible(False)
+        self.body.addWidget(self.new_releases_section)
 
         # Recent searches section
         self.recent_searches_section = QWidget()
@@ -314,6 +353,32 @@ class HomePage(QWidget):
         else:
             self.record.stop()
 
+    def set_checking_releases(self, checking: bool) -> None:
+        self.releases_loading_bar.setVisible(checking)
+        self.check_releases_btn.setEnabled(not checking)
+        self.check_releases_btn.setText("Checking..." if checking else "Check for new releases")
+
+    def update_new_releases(self, albums: list[SearchResult], singles: list[SearchResult]) -> None:
+        _clear_layout(self.new_releases_body)
+        has_any = bool(albums or singles)
+        self.new_releases_section.setVisible(has_any)
+        if albums:
+            grid = ResponsiveGrid(min_card_width=188, spacing=14)
+            cards: list[QWidget] = []
+            for alb in albums[:12]:
+                card = AlbumCard(alb, selected=False, theme_name=self._theme_name)
+                card.opened.connect(self.album_opened.emit)
+                card.toggled.connect(lambda _id, r=alb: self.release_download_requested.emit(r))
+                cards.append(card)
+            grid.set_cards(cards)
+            self.new_releases_body.addWidget(grid)
+        if singles:
+            for idx, sng in enumerate(singles[:8], start=1):
+                row = SongRow(idx, sng, selected=False, theme_name=self._theme_name)
+                row.toggled.connect(lambda _id, r=sng: self.release_download_requested.emit(r))
+                self.new_releases_body.addWidget(row)
+        self._update_empty_visibility()
+
     def update_saved_artists(self, artists: list[SearchResult]) -> None:
         _clear_layout(self.saved_artists_grid_wrap)
         visible = bool(artists)
@@ -322,9 +387,15 @@ class HomePage(QWidget):
             grid = ResponsiveGrid(min_card_width=196, spacing=14)
             cards: list[QWidget] = []
             for art in artists[:8]:
-                card = ArtistCard(art, selected=False, theme_name=self._theme_name)
+                card = ArtistCard(
+                    art,
+                    selected=False,
+                    theme_name=self._theme_name,
+                    is_favorite=bool(art.raw_data.get("_is_favorite")),
+                )
                 card.select_btn.setVisible(False)
                 card.opened.connect(self.artist_opened.emit)
+                card.favorite_toggled.connect(self.artist_favorite_toggled.emit)
                 cards.append(card)
             grid.set_cards(cards)
             self.saved_artists_grid_wrap.addWidget(grid)
@@ -421,6 +492,8 @@ class HomePage(QWidget):
     def apply_theme(self, theme_name: str) -> None:
         self._theme_name = theme_name
         palette = get_palette(theme_name)
+        self.check_releases_btn.setIcon(get_icon("refresh", color=palette.text_primary, size=14))
+        self.check_releases_btn.setIconSize(QSize(14, 14))
         for card in (self.music_shortcut, self.video_shortcut):
             icon_btn = getattr(card, "_icon_btn", None)
             if icon_btn is not None:

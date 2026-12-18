@@ -43,6 +43,7 @@ class MusicPage(QWidget):
 
     result_toggled = Signal(str)
     artist_opened = Signal(object)       # SearchResult
+    artist_favorite_toggled = Signal(object)  # SearchResult
     album_opened = Signal(object)        # SearchResult
     download_all_artist = Signal(object) # SearchResult
     download_all_album = Signal(object)  # SearchResult
@@ -159,9 +160,15 @@ class MusicPage(QWidget):
             grid = ResponsiveGrid(min_card_width=196, spacing=16)
             cards: list[QWidget] = []
             for art in self._saved_artists[:8]:
-                ac = ArtistCard(art, selected=False, theme_name=self._theme_name)
+                ac = ArtistCard(
+                    art,
+                    selected=False,
+                    theme_name=self._theme_name,
+                    is_favorite=bool(art.raw_data.get("_is_favorite")),
+                )
                 ac.select_btn.setVisible(False)
                 ac.opened.connect(self.artist_opened.emit)
+                ac.favorite_toggled.connect(self.artist_favorite_toggled.emit)
                 cards.append(ac)
             grid.set_cards(cards)
             self.content_layout.addWidget(grid)
@@ -191,9 +198,15 @@ class MusicPage(QWidget):
             grid = ResponsiveGrid(min_card_width=196, spacing=16)
             cards: list[QWidget] = []
             for res in artists:
-                card = ArtistCard(res, selected=res.id in selected_ids, theme_name=self._theme_name)
+                card = ArtistCard(
+                    res,
+                    selected=res.id in selected_ids,
+                    theme_name=self._theme_name,
+                    is_favorite=bool(res.raw_data.get("_is_favorite")),
+                )
                 card.toggled.connect(self.result_toggled.emit)
                 card.opened.connect(self.artist_opened.emit)
+                card.favorite_toggled.connect(self.artist_favorite_toggled.emit)
                 self._widgets_by_id[res.id] = card
                 cards.append(card)
             grid.set_cards(cards)
@@ -361,6 +374,30 @@ class MusicPage(QWidget):
             desc.setWordWrap(True)
             col.addWidget(desc)
         hl.addLayout(col, 1)
+
+        is_fav = bool(artist.raw_data.get("_is_favorite"))
+        fav_btn = QPushButton("Favorited" if is_fav else "Favorite")
+        fav_btn.setCursor(Qt.PointingHandCursor)
+        fav_btn.setIcon(
+            get_icon("star_filled" if is_fav else "star", color="#F59E0B" if is_fav else palette.text_secondary, size=16)
+        )
+        fav_btn.setIconSize(QSize(16, 16))
+
+        def _toggle_header_fav() -> None:
+            new_state = not bool(artist.raw_data.get("_is_favorite"))
+            artist.raw_data["_is_favorite"] = new_state
+            fav_btn.setText("Favorited" if new_state else "Favorite")
+            fav_btn.setIcon(
+                get_icon(
+                    "star_filled" if new_state else "star",
+                    color="#F59E0B" if new_state else palette.text_secondary,
+                    size=16,
+                )
+            )
+            self.artist_favorite_toggled.emit(artist)
+
+        fav_btn.clicked.connect(_toggle_header_fav)
+        hl.addWidget(fav_btn, 0, Qt.AlignVCenter)
 
         dl_all_btn = QPushButton("Download all")
         dl_all_btn.setObjectName("PrimaryButton")

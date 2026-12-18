@@ -8,9 +8,9 @@ from music_downloader_app.qt_ui.theme import get_palette
 
 
 class TopHeader(QFrame):
-    """Persistent top music search header with Artist, Album, and Song filters."""
+    """Persistent top music search header with Artist, Album, Song, and Playlist filters."""
 
-    mode_changed = Signal(str)  # "artist" | "album" | "song"
+    mode_changed = Signal(str)  # "artist" | "album" | "song" | "playlist"
     search_requested = Signal()
     settings_requested = Signal()
 
@@ -101,6 +101,7 @@ class TopHeader(QFrame):
             ("artist", "Artists"),
             ("album", "Albums"),
             ("song", "Songs"),
+            ("playlist", "Playlist"),
         ):
             pill = QPushButton(label_text)
             pill.setObjectName("FilterPill")
@@ -124,7 +125,7 @@ class TopHeader(QFrame):
         return self._mode
 
     def set_mode(self, mode: str, *, emit_signal: bool = True) -> None:
-        if mode not in {"artist", "album", "song"}:
+        if mode not in {"artist", "album", "song", "playlist"}:
             return
         self._mode = mode
         for key, pill in self._pills.items():
@@ -145,6 +146,9 @@ class TopHeader(QFrame):
             self.artist_input.setPlaceholderText("Artist name")
             self.album_input.setPlaceholderText("Album title")
             self.context_hint.setText("Enter artist and album — MP3 downloads")
+        elif mode == "playlist":
+            self.artist_input.setPlaceholderText("Paste a public Spotify or YouTube playlist link...")
+            self.context_hint.setText("Import playlist tracks — pick songs to download as MP3")
         else:
             self.artist_input.setPlaceholderText("Artist name")
             self.album_input.setPlaceholderText("Album (optional)")
@@ -171,7 +175,7 @@ class TopHeader(QFrame):
         self._update_clear_visibility()
 
     def _update_clear_visibility(self) -> None:
-        if self._mode == "artist":
+        if self._mode in {"artist", "playlist"}:
             has_text = bool(self.artist_input.text().strip())
         elif self._mode == "album":
             has_text = bool(self.artist_input.text().strip() or self.album_input.text().strip())

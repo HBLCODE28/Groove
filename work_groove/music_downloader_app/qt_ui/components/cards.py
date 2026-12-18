@@ -191,12 +191,21 @@ class _SelectableCardBase(QFrame):
 
 
 class ArtistCard(_SelectableCardBase):
-    """Spotify-inspired artist card with circular portrait. Clicking opens artist albums."""
+    """Spotify-inspired artist card with circular portrait, star favorite button, and select circle."""
 
     opened = Signal(object)
+    favorite_toggled = Signal(object)
 
-    def __init__(self, result: SearchResult, selected: bool = False, theme_name: str = "dark", parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        result: SearchResult,
+        selected: bool = False,
+        theme_name: str = "dark",
+        is_favorite: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(result, selected, theme_name, parent)
+        self._favorite = is_favorite or bool(result.raw_data.get("_is_favorite"))
         self.setObjectName("MediaCard")
         self.setFixedWidth(196)
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
@@ -207,6 +216,13 @@ class ArtistCard(_SelectableCardBase):
 
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
+        self.fav_btn = QPushButton()
+        self.fav_btn.setObjectName("GhostButton")
+        self.fav_btn.setFixedSize(28, 28)
+        self.fav_btn.setCursor(Qt.PointingHandCursor)
+        self.fav_btn.setIconSize(QSize(16, 16))
+        self.fav_btn.clicked.connect(self._on_fav_clicked)
+        top.addWidget(self.fav_btn)
         top.addStretch(1)
         self.select_btn = self._init_select_button()
         top.addWidget(self.select_btn)
@@ -239,7 +255,30 @@ class ArtistCard(_SelectableCardBase):
         else:
             self.setToolTip(f"{result.title}\n{result.subtitle}")
 
+        self._update_fav_icon()
         self.set_selected(selected)
+
+    def _on_fav_clicked(self) -> None:
+        self.set_favorite(not self._favorite)
+        self.favorite_toggled.emit(self.result)
+
+    def set_favorite(self, favorite: bool) -> None:
+        self._favorite = favorite
+        self.result.raw_data["_is_favorite"] = favorite
+        self._update_fav_icon()
+
+    def _update_fav_icon(self) -> None:
+        palette = get_palette(self._theme_name)
+        if self._favorite:
+            self.fav_btn.setIcon(get_icon("star_filled", color="#F59E0B", size=16))
+            self.fav_btn.setToolTip("Remove from favorites")
+        else:
+            self.fav_btn.setIcon(get_icon("star", color=palette.text_secondary, size=16))
+            self.fav_btn.setToolTip("Add to favorites")
+
+    def apply_theme(self, theme_name: str) -> None:
+        super().apply_theme(theme_name)
+        self._update_fav_icon()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:

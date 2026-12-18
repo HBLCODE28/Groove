@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal
 from uuid import uuid4
 
-SearchMode = Literal["artist", "album", "song"]
+SearchMode = Literal["artist", "album", "song", "playlist"]
 MediaFormat = Literal["mp3", "mp4"]
 ResultType = Literal["Artist", "Album", "Song", "Playlist", "Video"]
 DownloadStatus = Literal[
@@ -48,6 +48,7 @@ class SettingsData:
     theme: Literal["light", "dark"] = "dark"
     media_format: MediaFormat = "mp3"
     video_quality: str = "best"
+    embed_lyrics: bool = True
 
 
 @dataclass(slots=True)

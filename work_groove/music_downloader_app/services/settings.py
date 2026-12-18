@@ -30,6 +30,7 @@ class SettingsService:
                 theme="dark",
                 media_format=payload.get("media_format", "mp3") if payload.get("media_format", "mp3") in {"mp3", "mp4"} else "mp3",
                 video_quality=str(payload.get("video_quality", "best")),
+                embed_lyrics=bool(payload.get("embed_lyrics", True)),
             )
         except Exception as exc:
             LOGGER.exception("Failed to load settings: %s", exc)
@@ -44,6 +45,7 @@ class SettingsService:
             "theme": "dark",
             "media_format": settings.media_format,
             "video_quality": settings.video_quality,
+            "embed_lyrics": bool(getattr(settings, "embed_lyrics", True)),
         }
         self.settings_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 

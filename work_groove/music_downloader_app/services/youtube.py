@@ -40,6 +40,7 @@ from mutagen.id3 import (
     TSOP,
     TSRC,
     TXXX,
+    USLT,
 )
 from yt_dlp import YoutubeDL
 
@@ -1338,6 +1339,11 @@ class YouTubeService:
             language = first_value("language")
             if language:
                 set_text("TLAN", TLAN(encoding=3, text=language))
+
+            lyrics_text = metadata.get("lyrics")
+            if isinstance(lyrics_text, str) and lyrics_text.strip():
+                tags.delall("USLT")
+                tags.add(USLT(encoding=3, lang="eng", desc="", text=lyrics_text.strip()))
 
             media_type = first_value("media_type")
             if media_type:
