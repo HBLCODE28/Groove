@@ -553,16 +553,19 @@ class YouTubeService:
                     if ffmpeg_location:
                         base_options["ffmpeg_location"] = ffmpeg_location
 
-                    client_strategies = (
-                        None,
-                        ["android", "web"],
-                        ["tv_embedded", "mweb"],
-                        ["ios"],
-                    )
+                    video_strategies: list[tuple[str, list[str] | None]] = [
+                        (self._video_format_selector(video_quality), None),
+                        ("bv*+ba/b", None),
+                        ("18/b[ext=mp4]/best", None),
+                        (self._video_format_selector(video_quality), ["web_creator", "web"]),
+                        (self._video_format_selector(video_quality), ["android", "web"]),
+                        (self._video_format_selector(video_quality), ["ios"]),
+                    ]
                     last_vid_exc: Exception | None = None
-                    for clients in client_strategies:
+                    for fmt_selector, clients in video_strategies:
                         self._check_cancel(cancel_event)
                         options = dict(base_options)
+                        options["format"] = fmt_selector
                         if clients is not None:
                             options["extractor_args"] = {"youtube": {"player_client": clients}}
                         try:
@@ -576,8 +579,15 @@ class YouTubeService:
                         except Exception as exc:
                             last_vid_exc = exc
                             msg = str(exc).lower()
-                            if "403" in msg or "forbidden" in msg or "unable to download" in msg or "requested format" in msg:
-                                LOGGER.debug("Video client strategy %s failed for %s: %s", clients, target, exc)
+                            if (
+                                "403" in msg
+                                or "forbidden" in msg
+                                or "unable to download" in msg
+                                or "requested format" in msg
+                                or "only images" in msg
+                                or "needs to be reloaded" in msg
+                            ):
+                                LOGGER.debug("Video client strategy %s (%s) failed for %s: %s", clients, fmt_selector, target, exc)
                                 continue
                             raise
                     if last_vid_exc is not None:
@@ -1003,18 +1013,23 @@ class YouTubeService:
             "geo_bypass": True,
         }
 
-        # Rotate YouTube player clients and audio format selectors to recover from
-        # YouTube HTTP 403 Forbidden / SABR throttling on Topic & music streams.
+        # Rotate audio format selectors (webm/opus avoids YouTube 403/SABR on m4a
+        # streams) and player clients to recover from HTTP 403 / format errors.
         strategies: list[tuple[str, list[str] | None]] = [
+            ("bestaudio[ext=webm]/bestaudio/best", None),
+            ("bestaudio[ext=m4a]/bestaudio/best", None),
             ("bestaudio/best", None),
-            ("bestaudio[ext=webm]/bestaudio/best", ["android", "web"]),
-            ("bestaudio/best", ["tv_embedded", "mweb"]),
+            ("18/best[ext=mp4][acodec!=none]/best[acodec!=none]/best", None),
+            ("bestaudio/best", ["web_creator", "web"]),
+            ("bestaudio/best", ["android", "web"]),
             ("bestaudio/best", ["ios"]),
         ]
 
         last_exc: Exception | None = None
         for fmt_selector, clients in strategies:
             self._check_cancel(cancel_event)
+            for leftover in temp_folder.glob(f"{stem}.*"):
+                self._safe_unlink(leftover)
             options = dict(base_options)
             options["format"] = fmt_selector
             if clients is not None:
@@ -1030,7 +1045,14 @@ class YouTubeService:
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc).lower()
-                if "403" in msg or "forbidden" in msg or "unable to download" in msg or "requested format" in msg:
+                if (
+                    "403" in msg
+                    or "forbidden" in msg
+                    or "unable to download" in msg
+                    or "requested format" in msg
+                    or "only images" in msg
+                    or "needs to be reloaded" in msg
+                ):
                     LOGGER.debug("Audio client strategy %s (%s) failed for %s: %s", clients, fmt_selector, target, exc)
                     continue
                 raise
