@@ -229,6 +229,27 @@ class DownloadService:
             self._pause_condition.notify_all()
         self._emit_snapshot()
 
+    def retry_all_failed(self) -> int:
+        """Re-queue every failed or canceled item and return how many were re-queued."""
+        count = 0
+        for item in self.items:
+            if item.status not in {"failed", "canceled"}:
+                continue
+            item.cancel_requested = False
+            item.status = "queued"
+            item.progress = 0.0
+            item.status_message = "Queued (retry)"
+            item.detail_message = ""
+            item.error_message = None
+            self._cancel_events[item.id] = threading.Event()
+            count += 1
+        if count > 0:
+            with self._pause_condition:
+                self.paused = False
+                self._pause_condition.notify_all()
+            self._emit_snapshot()
+        return count
+
     def cancel_all(self) -> None:
         """Cancel every item that is not already finished."""
         for item in self.items:

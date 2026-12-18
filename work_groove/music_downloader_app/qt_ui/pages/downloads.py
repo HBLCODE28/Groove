@@ -25,6 +25,7 @@ class DownloadsPage(QWidget):
     cancel_all_requested = Signal()
     cancel_item_requested = Signal(str)
     retry_item_requested = Signal(str)
+    retry_all_failed_requested = Signal()
     open_folder_requested = Signal()
     open_path_requested = Signal(str)
 
@@ -54,6 +55,12 @@ class DownloadsPage(QWidget):
         title_col.addWidget(self.summary_label)
         top.addLayout(title_col, 1)
 
+        self.retry_all_btn = QPushButton("Retry failed")
+        self.retry_all_btn.setObjectName("PrimaryButton")
+        self.retry_all_btn.setCursor(Qt.PointingHandCursor)
+        self.retry_all_btn.setVisible(False)
+        self.retry_all_btn.clicked.connect(self.retry_all_failed_requested.emit)
+
         self.pause_btn = QPushButton("Pause")
         self.pause_btn.setCursor(Qt.PointingHandCursor)
         self.pause_btn.clicked.connect(self.pause_requested.emit)
@@ -71,6 +78,7 @@ class DownloadsPage(QWidget):
         self.open_folder_btn.setCursor(Qt.PointingHandCursor)
         self.open_folder_btn.clicked.connect(self.open_folder_requested.emit)
 
+        top.addWidget(self.retry_all_btn)
         top.addWidget(self.pause_btn)
         top.addWidget(self.resume_btn)
         top.addWidget(self.cancel_all_btn)
@@ -203,6 +211,9 @@ class DownloadsPage(QWidget):
         has_active_or_queued = any(
             it.status in {"queued", "waiting", "downloading", "paused"} for it in snapshot.items
         )
+        failed_count = sum(1 for it in snapshot.items if it.status in {"failed", "canceled"})
+        self.retry_all_btn.setVisible(failed_count > 0)
+        self.retry_all_btn.setText(f"Retry failed ({failed_count})" if failed_count > 0 else "Retry failed")
         self.pause_btn.setEnabled(has_active_or_queued and not snapshot.paused)
         self.resume_btn.setEnabled(snapshot.paused)
         self.cancel_all_btn.setEnabled(has_active_or_queued)

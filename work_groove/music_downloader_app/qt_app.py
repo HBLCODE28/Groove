@@ -276,6 +276,7 @@ class MusicDownloaderQtApp(QMainWindow):
         self.downloads_page.cancel_all_requested.connect(self._cancel_all_downloads)
         self.downloads_page.cancel_item_requested.connect(self._cancel_single_download)
         self.downloads_page.retry_item_requested.connect(self._retry_single_download)
+        self.downloads_page.retry_all_failed_requested.connect(self._retry_all_failed_downloads)
         self.downloads_page.open_folder_requested.connect(self.open_downloads_folder)
         self.downloads_page.open_path_requested.connect(self.open_local_path)
 
@@ -1433,6 +1434,11 @@ class MusicDownloaderQtApp(QMainWindow):
     def _retry_single_download(self, item_id: str) -> None:
         self.download_service.retry_item(item_id)
         self.toast.show_message("Re-queued item for retry.", kind="info")
+
+    def _retry_all_failed_downloads(self) -> None:
+        count = self.download_service.retry_all_failed()
+        if count > 0:
+            self.toast.show_message(f"Re-queued {count} failed item{'s' if count != 1 else ''} for retry.", kind="info")
 
     def _prompt_track_not_found_from_worker(
         self,

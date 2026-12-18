@@ -532,7 +532,7 @@ class YouTubeService:
                         elif status == "finished" and progress_callback:
                             progress_callback(96.0, "Finalizing MP4")
 
-                    options = {
+                    base_options = {
                         "format": self._video_format_selector(video_quality),
                         "merge_output_format": "mp4",
                         "outtmpl": str(temp_mp4),
@@ -541,19 +541,47 @@ class YouTubeService:
                         "skip_download": False,
                         "progress_hooks": [_hook],
                         "logger": CancelAwareLogger(),
-                        "retries": 2,
-                        "fragment_retries": 2,
+                        "retries": 3,
+                        "fragment_retries": 3,
                         "continuedl": False,
                         "overwrites": True,
                         "nopart": True,
                         "windowsfilenames": True,
+                        "cachedir": False,
+                        "geo_bypass": True,
                     }
                     if ffmpeg_location:
-                        options["ffmpeg_location"] = ffmpeg_location
+                        base_options["ffmpeg_location"] = ffmpeg_location
 
-                    with self._hide_child_console_windows():
-                        with YoutubeDL(options) as ydl:
-                            ydl.download([target])
+                    client_strategies = (
+                        None,
+                        ["android", "web"],
+                        ["tv_embedded", "mweb"],
+                        ["ios"],
+                    )
+                    last_vid_exc: Exception | None = None
+                    for clients in client_strategies:
+                        self._check_cancel(cancel_event)
+                        options = dict(base_options)
+                        if clients is not None:
+                            options["extractor_args"] = {"youtube": {"player_client": clients}}
+                        try:
+                            with self._hide_child_console_windows():
+                                with YoutubeDL(options) as ydl:
+                                    ydl.download([target])
+                            last_vid_exc = None
+                            break
+                        except DownloadCanceledError:
+                            raise
+                        except Exception as exc:
+                            last_vid_exc = exc
+                            msg = str(exc).lower()
+                            if "403" in msg or "forbidden" in msg or "unable to download" in msg or "requested format" in msg:
+                                LOGGER.debug("Video client strategy %s failed for %s: %s", clients, target, exc)
+                                continue
+                            raise
+                    if last_vid_exc is not None:
+                        raise last_vid_exc
 
                     self._wait_for_file_ready(temp_mp4)
                     if final_mp4.exists():
@@ -957,8 +985,7 @@ class YouTubeService:
             elif status == "finished" and progress_callback:
                 progress_callback(88.0, "Preparing conversion")
 
-        options = {
-            "format": "bestaudio[ext=m4a]/bestaudio/best",
+        base_options = {
             "outtmpl": output_template,
             "quiet": True,
             "noplaylist": True,
@@ -966,17 +993,50 @@ class YouTubeService:
             "skip_download": False,
             "progress_hooks": [_hook],
             "logger": CancelAwareLogger(),
-            "retries": 2,
-            "fragment_retries": 2,
+            "retries": 3,
+            "fragment_retries": 3,
             "continuedl": False,
             "overwrites": True,
             "nopart": True,
             "windowsfilenames": True,
+            "cachedir": False,
+            "geo_bypass": True,
         }
 
-        with self._hide_child_console_windows():
-            with YoutubeDL(options) as ydl:
-                ydl.download([target])
+        # Rotate YouTube player clients and audio format selectors to recover from
+        # YouTube HTTP 403 Forbidden / SABR throttling on Topic & music streams.
+        strategies: list[tuple[str, list[str] | None]] = [
+            ("bestaudio/best", None),
+            ("bestaudio[ext=webm]/bestaudio/best", ["android", "web"]),
+            ("bestaudio/best", ["tv_embedded", "mweb"]),
+            ("bestaudio/best", ["ios"]),
+        ]
+
+        last_exc: Exception | None = None
+        for fmt_selector, clients in strategies:
+            self._check_cancel(cancel_event)
+            options = dict(base_options)
+            options["format"] = fmt_selector
+            if clients is not None:
+                options["extractor_args"] = {"youtube": {"player_client": clients}}
+            try:
+                with self._hide_child_console_windows():
+                    with YoutubeDL(options) as ydl:
+                        ydl.download([target])
+                last_exc = None
+                break
+            except DownloadCanceledError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                if "403" in msg or "forbidden" in msg or "unable to download" in msg or "requested format" in msg:
+                    LOGGER.debug("Audio client strategy %s (%s) failed for %s: %s", clients, fmt_selector, target, exc)
+                    continue
+                raise
+
+        if last_exc is not None:
+            raise last_exc
 
         after = set(temp_folder.iterdir())
         created = [path for path in after - before if path.is_file()]
